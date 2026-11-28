@@ -339,6 +339,17 @@ impl Chain {
         }
     }
 
+    /// Whether every Hi-Fi field that `process` reads for `frames` frames from programme sample
+    /// `k` is in the decks' caches. When one is not, `process` would compute it on the calling
+    /// thread, which allocates and takes tens of milliseconds.
+    pub fn ready(&self, k: i64, frames: usize) -> bool {
+        self.stages.iter().zip(&self.offsets).all(|(st, off)| match st {
+            Stage::Ntsc(p, _) => p.fields_touched(k - off, frames).is_none_or(|mut r| r.all(|n| p.has_field(n))),
+            Stage::Pal(p, _) => p.fields_touched(k - off, frames).is_none_or(|mut r| r.all(|n| p.has_field(n))),
+            _ => true,
+        })
+    }
+
     /// Start from empty tape on the next block.
     pub fn restart(&mut self) {
         self.stages.iter_mut().for_each(|s| s.restart());

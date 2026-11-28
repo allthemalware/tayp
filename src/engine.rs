@@ -202,6 +202,9 @@ pub struct Engine {
     xfade: usize,
     /// Programme position the tape is at (the next block's first sample).
     expected: Option<i64>,
+    /// Whether the last block was a dropout because the worker had not yet prepared its Hi-Fi
+    /// fields; the decks are primed again when the fields arrive.
+    stalled: bool,
     rec_gain: f32,
     out_gain: f32,
     next_epoch: u64,
@@ -275,6 +278,7 @@ impl Engine {
             junk_r: vec![0.0; chain_frames],
             xfade: ((XFADE_S * rate).ceil() as usize).max(1),
             expected: None,
+            stalled: false,
             rec_gain: gain(RECORD_LEVEL),
             out_gain: gain(OUTPUT_LEVEL),
             next_epoch: 1 << 32,
@@ -309,6 +313,7 @@ impl Engine {
         self.hist_l.iter_mut().for_each(|v| *v = 0.0);
         self.hist_r.iter_mut().for_each(|v| *v = 0.0);
         self.expected = None;
+        self.stalled = false;
     }
 
     /// Process one block of the host (any length; split into blocks of at most `max_frames`).
@@ -329,8 +334,11 @@ impl Engine {
             self.rebuild_here();
         }
         if self.expected.is_some_and(|e| e != k) {
-            // a jump: the tape is now elsewhere, and the input before it is the run-up
-            self.prime(k);
+            // a jump: the tape is now elsewhere, and the input before it is the run-up; if the
+            // fields there are not ready the blocks wait for them (see `block`)
+            if !self.prime(k) {
+                self.stalled = true;
+            }
         }
         let mut done = 0;
         while done < n {
@@ -361,8 +369,30 @@ impl Engine {
         let n = left.len();
         let (rec0, out0) = (self.rec_gain, self.out_gain);
         let (rec1, out1) = (params::gain(self.shared.get(RECORD_LEVEL)), params::gain(self.shared.get(OUTPUT_LEVEL)));
+        // The worker keeps the Hi-Fi fields ready around the playhead. Where it has not (a jump
+        // to a place it was not watching, or a machine too busy to run it), computing them here
+        // would allocate and take tens of milliseconds, so the block is a dropout and the decks
+        // are primed again once the fields are there. An offline render computes them here, so a
+        // bounce is exact.
+        let enforce = !self.shared.offline();
+        if enforce {
+            let ready = self.cur.chain.ready(k, n);
+            if ready && self.stalled && self.prime(k) {
+                self.stalled = false;
+            }
+            if !ready || self.stalled {
+                self.stalled = true;
+                out_l.fill(0.0);
+                out_r.fill(0.0);
+                self.rec_gain = rec1;
+                self.out_gain = out1;
+                self.shared.note_peaks(left.iter().chain(right).fold(0.0f32, |m, v| m.max(v.abs())), 0.0);
+                self.remember(left, right);
+                return;
+            }
+        }
         self.cur.chain.process(left, right, out_l, out_r, k, rec0, rec1);
-        if let Some(next) = self.next.as_mut() {
+        if let Some(next) = self.next.as_mut().filter(|nx| !enforce || nx.chain.ready(k, n)) {
             let (xl, xr) = (&mut self.xl[..n], &mut self.xr[..n]);
             next.chain.process(left, right, xl, xr, k, rec0, rec1);
             for i in 0..n {
@@ -399,31 +429,41 @@ impl Engine {
         }
     }
 
-    /// Run the remembered input through `chain` as the programme just before `k`.
-    fn prime_chain(chain: &mut Chain, hist: (&[f32], &[f32]), at: usize, k: i64, bufs: (&mut [f32], &mut [f32], &mut [f32], &mut [f32]), rec: f32) {
+    /// Run the remembered input through `chain` as the programme just before `k`. With `enforce`,
+    /// nothing is run unless the Hi-Fi fields it reads are ready (see `Chain::ready`); returns
+    /// whether it was run.
+    #[allow(clippy::too_many_arguments)]
+    fn prime_chain(chain: &mut Chain, hist: (&[f32], &[f32]), at: usize, k: i64, bufs: (&mut [f32], &mut [f32], &mut [f32], &mut [f32]), rec: f32, enforce: bool) -> bool {
         let (pl, pr, jl, jr) = bufs;
         let p = hist.0.len();
+        let start = k - p as i64;
+        if enforce && !chain.ready(start, p) {
+            return false;
+        }
         for i in 0..p {
             pl[i] = hist.0[(at + i) % p];
             pr[i] = hist.1[(at + i) % p];
         }
         let m = chain.max_frames();
-        let start = k - p as i64;
         let mut done = 0;
         while done < p {
             let n = (p - done).min(m);
             chain.process(&pl[done..done + n], &pr[done..done + n], &mut jl[..n], &mut jr[..n], start + done as i64, rec, rec);
             done += n;
         }
+        true
     }
 
-    fn prime(&mut self, k: i64) {
+    /// Prime the decks for a block at `k`; whether the one playing was primed.
+    fn prime(&mut self, k: i64) -> bool {
         let rec = self.rec_gain;
+        let enforce = !self.shared.offline();
         let hist = (&self.hist_l[..], &self.hist_r[..]);
-        Self::prime_chain(&mut self.cur.chain, hist, self.hist_pos, k, (&mut self.prime_l, &mut self.prime_r, &mut self.junk_l, &mut self.junk_r), rec);
+        let primed = Self::prime_chain(&mut self.cur.chain, hist, self.hist_pos, k, (&mut self.prime_l, &mut self.prime_r, &mut self.junk_l, &mut self.junk_r), rec, enforce);
         if let Some(n) = self.next.as_mut() {
-            Self::prime_chain(&mut n.chain, hist, self.hist_pos, k, (&mut self.prime_l, &mut self.prime_r, &mut self.junk_l, &mut self.junk_r), rec);
+            Self::prime_chain(&mut n.chain, hist, self.hist_pos, k, (&mut self.prime_l, &mut self.prime_r, &mut self.junk_l, &mut self.junk_r), rec, enforce);
         }
+        primed
     }
 
     /// Take what the worker has sent: new decks (primed, then faded in) and Hi-Fi fields.
@@ -474,7 +514,10 @@ impl Engine {
         if let Some(k) = self.expected {
             let rec = self.rec_gain;
             let hist = (&self.hist_l[..], &self.hist_r[..]);
-            Self::prime_chain(&mut live.chain, hist, self.hist_pos, k, (&mut self.prime_l, &mut self.prime_r, &mut self.junk_l, &mut self.junk_r), rec);
+            // the worker filled this chain's fields around where the tape was; if it has moved
+            // beyond them (a worker starved of time) the new decks start unprimed, which is a
+            // brief blemish in the crossfade
+            Self::prime_chain(&mut live.chain, hist, self.hist_pos, k, (&mut self.prime_l, &mut self.prime_r, &mut self.junk_l, &mut self.junk_r), rec, !self.shared.offline());
         }
         if let Some(old) = self.next.replace(live) {
             self.dispose(Garbage::Chain(old.chain));

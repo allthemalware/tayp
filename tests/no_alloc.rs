@@ -1,6 +1,7 @@
 //! The audio thread neither allocates nor frees memory: not while playing Hi-Fi, not when a
-//! setting changes and new decks are faded in, not when the loop jumps back. The worker thread
-//! may; the allocator below counts only the thread that processes.
+//! setting changes and new decks are faded in, not when the loop jumps back, and not when the
+//! tape is somewhere the worker has not prepared (then the block is a dropout until it has). The
+//! worker thread may allocate; the allocator below counts only the thread that processes.
 
 mod common;
 
@@ -8,6 +9,7 @@ use common::*;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 use tayp::params::*;
 use tayp::presets::PRESETS;
@@ -48,8 +50,12 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
+/// The counters are shared, so the tests take turns.
+static SERIAL: Mutex<()> = Mutex::new(());
+
 #[test]
 fn the_audio_thread_does_not_allocate() {
+    let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let rate = 48_000.0;
     let block = 128usize;
     for (name, gens) in [("Hi-Fi Worn", 2.0), ("Answering Machine: Digital Exchange", 1.0), ("Reel Master To Cassette", 1.0)] {
@@ -89,6 +95,63 @@ fn run(name: &str, gens: f64, rate: f64, block: usize) {
     let (a, f) = (ALLOCS.load(Ordering::Relaxed), FREES.load(Ordering::Relaxed));
     assert!(counted > 1000);
     assert_eq!((a, f), (0, 0), "{name}: {a} allocations and {f} frees on the audio thread over {counted} blocks");
+    inst.deactivate();
+}
+
+/// The tape is moved to a place the worker was not watching, so the Hi-Fi fields there do not
+/// exist yet and computing them on the audio thread would allocate and take tens of
+/// milliseconds. The blocks there are a dropout (exact silence) with nothing allocated or freed,
+/// until the worker has the fields; then the sound comes back, still without allocating.
+#[test]
+fn a_jump_to_an_unprepared_place_is_a_dropout_not_an_allocation() {
+    let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (rate, block) = (48_000.0, 128usize);
+    let mut inst = Instance::new();
+    let k = PRESETS.iter().position(|p| p.name == "Hi-Fi Worn").unwrap();
+    inst.flush(&[(PRESET, (k + 1) as f64), (GENERATIONS, 2.0)]);
+    inst.activate(rate, block);
+    let here = 5 * rate as i64;
+    let far = 90 * rate as i64;
+    let pace = || std::thread::sleep(Duration::from_micros(1500));
+    let peak = |o: &(Vec<f32>, Vec<f32>)| o.0.iter().chain(&o.1).fold(0.0f32, |m, v| m.max(v.abs()));
+
+    // play where the worker is watching, until the sound is there
+    let (l, r) = programme(here, 1000 * block, rate);
+    let mut sounded = false;
+    for b in 0..1000 {
+        let s = b * block..(b + 1) * block;
+        let o = process_counted(&inst, &l[s.clone()], &r[s], here + (b * block) as i64, here, &[], false);
+        sounded |= peak(&o) > 1e-3;
+        pace();
+    }
+    assert!(sounded, "the sound plays where the worker has the fields");
+
+    // jump to a place nobody was watching, and play it at once, as a host does
+    ALLOCS.store(0, Ordering::Relaxed);
+    FREES.store(0, Ordering::Relaxed);
+    let (l, r) = programme(far, 2000 * block, rate);
+    let mut dropout_blocks = 0;
+    let mut back = None;
+    for b in 0..2000 {
+        let s = b * block..(b + 1) * block;
+        let o = process_counted(&inst, &l[s.clone()], &r[s], far + (b * block) as i64, here, &[], true);
+        if b == 0 {
+            assert_eq!(peak(&o), 0.0, "the first block at an unprepared place is a dropout");
+        }
+        if peak(&o) == 0.0 {
+            dropout_blocks += 1;
+        } else if peak(&o) > 1e-3 && back.is_none() {
+            back = Some(b);
+        }
+        if b >= 600 && back.is_some() {
+            break;
+        }
+        pace();
+    }
+    let (a, f) = (ALLOCS.load(Ordering::Relaxed), FREES.load(Ordering::Relaxed));
+    assert_eq!((a, f), (0, 0), "{a} allocations and {f} frees on the audio thread around the jump");
+    assert!(dropout_blocks > 0);
+    assert!(back.is_some(), "the sound comes back once the worker has the fields ({dropout_blocks} blocks of dropout)");
     inst.deactivate();
 }
 

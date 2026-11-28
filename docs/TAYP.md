@@ -143,9 +143,10 @@ the stream gives the same output bit for bit, and nothing is allocated while the
 
 With "Tape follows the timeline" on (the default) and the host playing, programme sample `k` is
 the host's song position in samples, so a given bar always meets the same stretch of the same tape:
-playback, a bounce and the command line give the same sound. Tests play VHS presets (mono, stereo,
-Hi-Fi, three generations) through the plugin in blocks of 1 to 256 frames and compare them with the
-command line's processors bit for bit, and a telephone line, microcassette and cassette copy with
+playback, a bounce and the command line give the same sound (live, bar the dropout described under
+"Realtime"). Tests play VHS presets (mono, stereo, Hi-Fi, three generations) through the plugin as
+an offline render, in blocks of 1 to 256 frames, and compare them with the command line's
+processors bit for bit, and a telephone line, microcassette and cassette copy with
 the machines run on their own. Positions within 3 samples of where the tape would be are taken as
 the same place (timelines converted from beats can be a sample off).
 
@@ -173,8 +174,11 @@ machine and a reel copied to cassette, over loop jumps and a change of setting).
 The Hi-Fi carrier level of a field needs the tape's roughness walk along the whole track, about
 1 ms of work, once per field per generation. The worker computes the fields half a second ahead of
 the playhead, of the loop start and of the place the stopped transport is parked at. A jump during
-playback to a place the worker has not prepared computes the switching window on the audio thread
-(about 35 ms per Hi-Fi generation): a dropout in a live session, exact in a bounce.
+playback to a place the worker has not prepared, or a machine too busy to run the worker in time,
+would mean computing the switching window on the audio thread (about 35 ms per Hi-Fi generation).
+The plugin does not: the blocks are a dropout, silence, until the worker has the fields (tens of
+milliseconds), and the decks are primed again then. An offline render computes them on the audio
+thread, so a bounce is exact. `tests/no_alloc.rs` covers the jump.
 
 Measured on one thread of a desktop processor at 48 kHz, paced at real time, with a 3 s loop and a
 change of setting (the worst block is a loop wrap or a change, which primes the whole path):

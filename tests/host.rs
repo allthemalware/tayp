@@ -63,6 +63,10 @@ fn preset_index(name: &str) -> usize {
     PRESETS.iter().position(|p| p.name == name).unwrap_or_else(|| panic!("no preset {name}"))
 }
 
+/// An offline render (a bounce) computes everything it needs on the audio thread, however much
+/// faster than real time it runs, so it plays exactly what the command line plays. Live, a block
+/// whose Hi-Fi fields the worker has not prepared is a dropout instead
+/// (`tests/no_alloc.rs`), which the test would take for a difference.
 #[test]
 fn the_plugin_plays_what_the_command_line_plays() {
     for (preset, cli, track, gens) in [
@@ -77,6 +81,7 @@ fn the_plugin_plays_what_the_command_line_plays() {
         inst.flush(&[(PRESET, (preset_index(preset) + 1) as f64)]);
         inst.flush(&[(TRACK, track as f64), (GENERATIONS, gens as f64)]);
         inst.activate(RATE, 256);
+        inst.set_offline(true);
         let k0 = 480_000;
         let (left, right, ol, or) = play(&inst, k0, 2.0);
         let channels = if track == TRACK_MONO { 1 } else { 2 };
