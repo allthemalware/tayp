@@ -205,8 +205,8 @@ spacing-loss filters their range and length in time at any rate (vhs-phys's `tes
 
 ## Limits
 
-* The editor has been tested off screen (its pages rendered to images, its interaction and its
-  path to the host); it has not yet been opened in a host.
+* The editor has been used in Bitwig on Linux. Its pages are also drawn off screen for the tests
+  and for the pictures in the README; nothing has been tried on macOS or Windows.
 * The VHS Hi-Fi tracks are the carrier level model of vhs-phys's `docs/AUDIO.md`: the FM carriers, the 2:1
   compander and the deck's 20 kHz output filter are not modelled.
 * The recording-zone model makes the long-wavelength sensitivity fall as one over the bias once the
