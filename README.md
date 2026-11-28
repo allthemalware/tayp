@@ -20,9 +20,21 @@ Needs a recent stable Rust toolchain.
 
 ```sh
 cargo build --release
-cp target/release/libtayp.so ~/.clap/tayp.clap   # Linux; the .clap is the library renamed
 cargo test
 ```
+
+A `.clap` is the built library under another name (on macOS, a bundle). Copy it to one of the
+places a host looks:
+
+| OS | Built file | Install as |
+| --- | --- | --- |
+| Linux | `target/release/libtayp.so` | `~/.clap/tayp.clap` |
+| macOS | `target/release/libtayp.dylib`, in a bundle | `~/Library/Audio/Plug-Ins/CLAP/tayp.clap` |
+| Windows | `target\release\tayp.dll` | `%COMMONPROGRAMFILES%\CLAP\tayp.clap` |
+
+[`build.yml`](.github/workflows/build.yml) builds and tests all three on every push and keeps the
+result as an artifact of the run, with the macOS bundle made up. Those builds are unsigned and,
+apart from Linux, untried.
 
 The plugin is `vhs-phys.tayp`, one stereo input and one stereo output.
 

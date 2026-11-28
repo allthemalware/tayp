@@ -1,0 +1,100 @@
+name: Build
+
+# Early build: this builds the plugin for Linux, macOS and Windows, runs the tests and keeps the
+# result as a download of the run. It publishes nothing. Actions are pinned to a commit.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux-x86_64
+          - os: macos-latest
+            platform: macos-arm64
+          - os: windows-2022
+            platform: windows-x86_64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install the X11 headers (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libx11-dev libxcb1-dev libxkbcommon-dev
+
+      - name: Build
+        run: cargo build --release --locked
+
+      # A .clap is the shared library under another name; on macOS it is a bundle.
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          mkdir dist
+          case "$RUNNER_OS" in
+            Linux)
+              cp target/release/libtayp.so dist/tayp.clap
+              ;;
+            Windows)
+              cp target/release/tayp.dll dist/tayp.clap
+              ;;
+            macOS)
+              bundle=dist/tayp.clap/Contents
+              mkdir -p "$bundle/MacOS"
+              cp target/release/libtayp.dylib "$bundle/MacOS/tayp"
+              printf 'BNDL????' > "$bundle/PkgInfo"
+              cat > "$bundle/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>tayp</string>
+            <key>CFBundleIdentifier</key><string>vhs-phys.tayp</string>
+            <key>CFBundleName</key><string>Tayp</string>
+            <key>CFBundlePackageType</key><string>BNDL</string>
+            <key>CFBundleSignature</key><string>????</string>
+            <key>CFBundleShortVersionString</key><string>${version}</string>
+            <key>CFBundleVersion</key><string>${version}</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+              # ad hoc only: no developer identity, so the bundle is not notarised
+              codesign --force --sign - dist/tayp.clap
+              ;;
+          esac
+          ls -lR dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tayp-early-build-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+      # After the upload, so a failing test still leaves the build to look at.
+      - name: Test
+        run: cargo test --release --locked
