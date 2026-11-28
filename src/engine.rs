@@ -1,0 +1,688 @@
+//! The plugin's processing: a chain of decks on the audio thread, and a worker thread that
+//! builds new decks when a setting changes and computes the Hi-Fi tracks ahead of the playhead.
+//!
+//! The tape follows the host's timeline: sample `k` of the programme is always the same stretch
+//! of the same tape, so a bounce is the same sound as playback and as the command line. When the
+//! host jumps (a seek, a loop), the decks are primed with the input that came just before, as if
+//! the programme had run on into the new place: the output stays continuous and the filters and
+//! the variable delay start in their running state rather than from silence.
+//!
+//! On the audio thread nothing is allocated or freed in the steady state: old decks and spent
+//! Hi-Fi fields go back to the worker to be dropped there.
+
+use crate::chain::{AnyField, Chain, FieldSource, Windows};
+use crate::params::{self, Settings, COUNT, OUTPUT_LEVEL, RECORD_LEVEL, TIMELINE};
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Input kept for priming the decks after a jump or a rebuild, seconds: the VHS deck's variable
+/// delay and loss filter fill in 2 ms and the 80 Hz high-pass of its head amplifier settles within
+/// it (its time constant is 2 ms). A chain whose latency is longer is primed for its latency and
+/// `PRIME_SETTLE_S` more, so the tape is full where the output starts.
+const PRIME_S: f64 = 0.015;
+const PRIME_SETTLE_S: f64 = 0.005;
+/// Crossfade from the old decks to new ones after a change of setting, seconds.
+const XFADE_S: f64 = 0.03;
+/// A host position this many samples from where the tape would be is taken as the same place
+/// (timelines that convert from beats can be a sample off).
+const JITTER: i64 = 3;
+/// The worker waits this long after the last change of a setting before building new decks,
+/// and builds at least this often while settings keep changing (automation).
+const DEBOUNCE: Duration = Duration::from_millis(25);
+const MAX_WAIT: Duration = Duration::from_millis(120);
+/// How far ahead of the playhead (and of the loop start) the worker keeps the Hi-Fi fields, s.
+const LOOKAHEAD_S: f64 = 0.5;
+/// Hi-Fi fields each deck keeps: the switching window behind and the look-ahead past the
+/// playhead, the loop start and the place the stopped transport is parked at, with room to spare.
+const FIELD_CACHE: usize = 256;
+/// The decks keep fields this far outside the windows; the worker forgets having sent them a
+/// little nearer, so it sends again whatever the decks may have given up.
+const KEEP_MARGIN: i64 = 6;
+const FORGET_MARGIN: i64 = 3;
+/// Fields the worker computes before it looks at its messages again.
+const FIELDS_PER_ROUND: usize = 6;
+/// Worker sleep when idle.
+const IDLE: Duration = Duration::from_millis(3);
+/// Capacity of the channels between the threads.
+const TO_AUDIO: usize = 1024;
+const TO_WORKER: usize = 4096;
+
+/// Parameter values and the playhead, shared by the host's threads and the worker.
+pub struct Shared {
+    values: [AtomicU64; COUNT],
+    /// Bumped whenever a setting that shapes the decks changes.
+    version: AtomicU64,
+    /// Programme position of the block being played, the loop start, and where the host's
+    /// transport was last parked while stopped (`i64::MIN`: none). Play starts from the parked
+    /// place, so the worker keeps the Hi-Fi fields there ready too.
+    position: AtomicI64,
+    loop_start: AtomicI64,
+    cue: AtomicI64,
+    /// The host renders offline: settings take effect at the block they arrive in, decks are
+    /// built on the audio thread and the worker builds nothing, so a bounce is reproducible.
+    offline: AtomicBool,
+    stop: AtomicBool,
+    /// Largest input and output sample since the editor last looked (f32 bits of a positive
+    /// value, so their order is the values' order), and the running latency in samples and rate.
+    peaks: [AtomicU32; 2],
+    latency: AtomicU32,
+    rate: AtomicU64,
+}
+
+impl Shared {
+    pub fn new(s: &Settings) -> Self {
+        Self {
+            values: std::array::from_fn(|i| AtomicU64::new(s.v[i].to_bits())),
+            version: AtomicU64::new(0),
+            position: AtomicI64::new(0),
+            loop_start: AtomicI64::new(i64::MIN),
+            cue: AtomicI64::new(i64::MIN),
+            offline: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            peaks: [AtomicU32::new(0), AtomicU32::new(0)],
+            latency: AtomicU32::new(0),
+            rate: AtomicU64::new(0),
+        }
+    }
+
+    pub fn get(&self, i: usize) -> f64 {
+        f64::from_bits(self.values[i].load(Ordering::Relaxed))
+    }
+
+    pub fn settings(&self) -> Settings {
+        Settings { v: std::array::from_fn(|i| self.get(i)) }
+    }
+
+    /// Set parameter `i`; true when the value changed.
+    pub fn set(&self, i: usize, x: f64) -> bool {
+        let x = params::clamp(i, x);
+        let old = self.values[i].swap(x.to_bits(), Ordering::AcqRel);
+        let changed = f64::from_bits(old) != x;
+        if changed && Settings::shapes_the_decks(i) {
+            self.version.fetch_add(1, Ordering::AcqRel);
+        }
+        changed
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    pub fn set_offline(&self, offline: bool) {
+        self.offline.store(offline, Ordering::Release);
+    }
+
+    pub fn offline(&self) -> bool {
+        self.offline.load(Ordering::Acquire)
+    }
+
+    fn note_peaks(&self, input: f32, output: f32) {
+        self.peaks[0].fetch_max(input.abs().to_bits(), Ordering::Relaxed);
+        self.peaks[1].fetch_max(output.abs().to_bits(), Ordering::Relaxed);
+    }
+
+    /// The largest input and output sample since the last call.
+    pub fn take_peaks(&self) -> [f32; 2] {
+        [f32::from_bits(self.peaks[0].swap(0, Ordering::Relaxed)), f32::from_bits(self.peaks[1].swap(0, Ordering::Relaxed))]
+    }
+
+    /// The latency of the running machines, ms (0 when the plugin is not active).
+    pub fn latency_ms(&self) -> f64 {
+        let rate = f64::from_bits(self.rate.load(Ordering::Acquire));
+        if rate > 0.0 {
+            self.latency.load(Ordering::Acquire) as f64 / rate * 1e3
+        } else {
+            0.0
+        }
+    }
+}
+
+/// The host's transport for one block.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Transport {
+    pub playing: bool,
+    /// Song position and loop start, seconds, when the host gives them.
+    pub seconds: Option<f64>,
+    pub loop_start: Option<f64>,
+}
+
+enum ToAudio {
+    Chain { epoch: u64, version: u64, chain: Box<Chain> },
+    Field { epoch: u64, gen: usize, field: AnyField },
+}
+
+enum ToWorker {
+    /// Keep the fields of this chain ready (it already has those in `sent`).
+    Track { epoch: u64, sources: Vec<Option<FieldSource>>, offsets: Vec<i64>, sent: Vec<BTreeSet<i64>> },
+    /// Something to drop off the audio thread.
+    Dispose(Garbage),
+}
+
+#[allow(dead_code)] // held only to be dropped on the worker
+enum Garbage {
+    Chain(Box<Chain>),
+    Field(AnyField),
+}
+
+/// A chain in use on the audio thread.
+struct Live {
+    chain: Box<Chain>,
+    epoch: u64,
+    version: u64,
+    /// Samples since it took over (the crossfade position for an incoming chain).
+    run: usize,
+}
+
+pub struct Engine {
+    shared: Arc<Shared>,
+    rate: f64,
+    max_frames: usize,
+    /// Frames a chain takes in one call: the host's largest block or the prime, whichever is more.
+    chain_frames: usize,
+    /// What the decks were built for; the latency follows it, so a change needs a restart.
+    layout: [usize; 4],
+    cur: Live,
+    next: Option<Live>,
+    /// Output of the incoming chain during a crossfade.
+    xl: Vec<f32>,
+    xr: Vec<f32>,
+    /// The last `prime` frames of input, a ring ending at `hist_pos`.
+    hist_l: Vec<f32>,
+    hist_r: Vec<f32>,
+    hist_pos: usize,
+    /// Primed input laid out in order, and where the primed output goes.
+    prime_l: Vec<f32>,
+    prime_r: Vec<f32>,
+    junk_l: Vec<f32>,
+    junk_r: Vec<f32>,
+    xfade: usize,
+    /// Programme position the tape is at (the next block's first sample).
+    expected: Option<i64>,
+    rec_gain: f32,
+    out_gain: f32,
+    next_epoch: u64,
+    tx: SyncSender<ToWorker>,
+    rx: Receiver<ToAudio>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Engine {
+    /// Build the decks for the current settings and start the worker. Called by `activate`, on
+    /// the main thread, where allocating and waiting are allowed.
+    pub fn new(shared: Arc<Shared>, rate: f64, max_frames: usize) -> Result<Self, String> {
+        let settings = shared.settings();
+        let layout = settings.layout();
+        let version = shared.version();
+        // the latency depends on the layout only, so a chain built now tells the prime's length
+        let latency = Chain::new(&settings, rate, 1)?.latency();
+        let prime = ((PRIME_S * rate).ceil() as usize).max(latency + (PRIME_SETTLE_S * rate).ceil() as usize);
+        let chain_frames = max_frames.max(prime);
+        let mut chain = Box::new(Chain::new(&settings, rate, chain_frames)?);
+        chain.set_field_cache_capacity(FIELD_CACHE);
+        let sources = chain.field_sources();
+        let offsets: Vec<i64> = (0..chain.stages()).map(|g| chain.offset(g)).collect();
+        // the fields around where the playhead was last time and where the transport is parked,
+        // so the first block finds them
+        let mut sent = vec![BTreeSet::new(); sources.len()];
+        for place in [&shared.position, &shared.cue] {
+            let at = place.load(Ordering::Acquire);
+            if at != i64::MIN {
+                warm(&chain, &sources, &offsets, at, prime, LOOKAHEAD_S * rate, &mut sent);
+            }
+        }
+
+        let (tx_w, rx_w) = sync_channel(TO_WORKER);
+        let (tx_a, rx_a) = sync_channel(TO_AUDIO);
+        tx_w.send(ToWorker::Track { epoch: 0, sources, offsets, sent }).map_err(|e| e.to_string())?;
+        let worker = Worker {
+            shared: shared.clone(),
+            rx: rx_w,
+            tx: tx_a,
+            rate,
+            chain_frames,
+            layout,
+            prime,
+            next_epoch: 1,
+            tracked: None,
+            seen_version: version,
+            seen_at: Instant::now(),
+            built_version: version,
+            last_build: Instant::now(),
+        };
+        let handle = std::thread::Builder::new().name("vhsphys-worker".into()).spawn(move || worker.run()).map_err(|e| e.to_string())?;
+        shared.latency.store(chain.latency() as u32, Ordering::Release);
+        shared.rate.store(rate.to_bits(), Ordering::Release);
+        let gain = |i: usize| params::gain(shared.get(i));
+        Ok(Self {
+            rate,
+            max_frames,
+            chain_frames,
+            layout,
+            cur: Live { chain, epoch: 0, version, run: 0 },
+            next: None,
+            xl: vec![0.0; max_frames],
+            xr: vec![0.0; max_frames],
+            hist_l: vec![0.0; prime],
+            hist_r: vec![0.0; prime],
+            hist_pos: 0,
+            prime_l: vec![0.0; prime],
+            prime_r: vec![0.0; prime],
+            junk_l: vec![0.0; chain_frames],
+            junk_r: vec![0.0; chain_frames],
+            xfade: ((XFADE_S * rate).ceil() as usize).max(1),
+            expected: None,
+            rec_gain: gain(RECORD_LEVEL),
+            out_gain: gain(OUTPUT_LEVEL),
+            next_epoch: 1 << 32,
+            tx: tx_w,
+            rx: rx_a,
+            worker: Some(handle),
+            shared,
+        })
+    }
+
+    pub fn rate(&self) -> f64 {
+        self.rate
+    }
+
+    /// Samples from input to output, as reported to the host.
+    pub fn latency(&self) -> usize {
+        self.cur.chain.latency()
+    }
+
+    /// The layout of the decks in use (see `Settings::layout`); a different one needs the host
+    /// to restart the plugin.
+    pub fn layout(&self) -> [usize; 4] {
+        self.layout
+    }
+
+    /// Start from empty tape on the next block (the host's `reset`).
+    pub fn reset(&mut self) {
+        self.cur.chain.restart();
+        if let Some(n) = self.next.as_mut() {
+            n.chain.restart();
+        }
+        self.hist_l.iter_mut().for_each(|v| *v = 0.0);
+        self.hist_r.iter_mut().for_each(|v| *v = 0.0);
+        self.expected = None;
+    }
+
+    /// Process one block of the host (any length; split into blocks of at most `max_frames`).
+    pub fn process(&mut self, left: &[f32], right: &[f32], out_l: &mut [f32], out_r: &mut [f32], transport: Transport) {
+        let n = left.len();
+        let k = self.position(transport);
+        self.shared.position.store(k, Ordering::Release);
+        if !transport.playing {
+            if let Some(s) = transport.seconds {
+                self.shared.cue.store((s * self.rate).round() as i64, Ordering::Release);
+            }
+        }
+        let loop_start = transport.loop_start.map_or(i64::MIN, |s| (s * self.rate).round() as i64);
+        self.shared.loop_start.store(loop_start, Ordering::Release);
+        self.receive();
+        self.release_fields(k, loop_start);
+        if self.shared.offline() {
+            self.rebuild_here();
+        }
+        if self.expected.is_some_and(|e| e != k) {
+            // a jump: the tape is now elsewhere, and the input before it is the run-up
+            self.prime(k);
+        }
+        let mut done = 0;
+        while done < n {
+            let m = (n - done).min(self.max_frames);
+            let r = done..done + m;
+            self.block(&left[r.clone()], &right[r.clone()], &mut out_l[r.clone()], &mut out_r[r.clone()], k + done as i64);
+            done += m;
+        }
+        self.expected = Some(k + n as i64);
+    }
+
+    /// Where on the tape this block plays. With the tape on the timeline and the host playing,
+    /// the host's song position; otherwise the tape runs on from where it was.
+    fn position(&self, t: Transport) -> i64 {
+        if self.shared.get(TIMELINE) >= 0.5 && t.playing {
+            if let Some(s) = t.seconds {
+                let host = (s * self.rate).round() as i64;
+                return match self.expected {
+                    Some(e) if (host - e).abs() <= JITTER => e,
+                    _ => host,
+                };
+            }
+        }
+        self.expected.unwrap_or(0)
+    }
+
+    fn block(&mut self, left: &[f32], right: &[f32], out_l: &mut [f32], out_r: &mut [f32], k: i64) {
+        let n = left.len();
+        let (rec0, out0) = (self.rec_gain, self.out_gain);
+        let (rec1, out1) = (params::gain(self.shared.get(RECORD_LEVEL)), params::gain(self.shared.get(OUTPUT_LEVEL)));
+        self.cur.chain.process(left, right, out_l, out_r, k, rec0, rec1);
+        if let Some(next) = self.next.as_mut() {
+            let (xl, xr) = (&mut self.xl[..n], &mut self.xr[..n]);
+            next.chain.process(left, right, xl, xr, k, rec0, rec1);
+            for i in 0..n {
+                let g = ((next.run + i) as f32 / self.xfade as f32).min(1.0);
+                out_l[i] += g * (xl[i] - out_l[i]);
+                out_r[i] += g * (xr[i] - out_r[i]);
+            }
+            next.run += n;
+            if next.run >= self.xfade {
+                let old = std::mem::replace(&mut self.cur, self.next.take().unwrap());
+                self.dispose(Garbage::Chain(old.chain));
+            }
+        }
+        let step = (out1 - out0) / n.max(1) as f32;
+        for i in 0..n {
+            let g = out0 + step * i as f32;
+            out_l[i] *= g;
+            out_r[i] *= g;
+        }
+        self.rec_gain = rec1;
+        self.out_gain = out1;
+        let peak = |a: &[f32], b: &[f32]| a.iter().chain(b).fold(0.0f32, |m, v| m.max(v.abs()));
+        self.shared.note_peaks(peak(left, right), peak(out_l, out_r));
+        self.remember(left, right);
+    }
+
+    /// Keep the input for priming.
+    fn remember(&mut self, left: &[f32], right: &[f32]) {
+        let p = self.hist_l.len();
+        for (l, r) in left.iter().zip(right) {
+            self.hist_l[self.hist_pos] = *l;
+            self.hist_r[self.hist_pos] = *r;
+            self.hist_pos = (self.hist_pos + 1) % p;
+        }
+    }
+
+    /// Run the remembered input through `chain` as the programme just before `k`.
+    fn prime_chain(chain: &mut Chain, hist: (&[f32], &[f32]), at: usize, k: i64, bufs: (&mut [f32], &mut [f32], &mut [f32], &mut [f32]), rec: f32) {
+        let (pl, pr, jl, jr) = bufs;
+        let p = hist.0.len();
+        for i in 0..p {
+            pl[i] = hist.0[(at + i) % p];
+            pr[i] = hist.1[(at + i) % p];
+        }
+        let m = chain.max_frames();
+        let start = k - p as i64;
+        let mut done = 0;
+        while done < p {
+            let n = (p - done).min(m);
+            chain.process(&pl[done..done + n], &pr[done..done + n], &mut jl[..n], &mut jr[..n], start + done as i64, rec, rec);
+            done += n;
+        }
+    }
+
+    fn prime(&mut self, k: i64) {
+        let rec = self.rec_gain;
+        let hist = (&self.hist_l[..], &self.hist_r[..]);
+        Self::prime_chain(&mut self.cur.chain, hist, self.hist_pos, k, (&mut self.prime_l, &mut self.prime_r, &mut self.junk_l, &mut self.junk_r), rec);
+        if let Some(n) = self.next.as_mut() {
+            Self::prime_chain(&mut n.chain, hist, self.hist_pos, k, (&mut self.prime_l, &mut self.prime_r, &mut self.junk_l, &mut self.junk_r), rec);
+        }
+    }
+
+    /// Take what the worker has sent: new decks (primed, then faded in) and Hi-Fi fields.
+    fn receive(&mut self) {
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                ToAudio::Chain { epoch, version, chain } => {
+                    if self.shared.offline() || chain.layout() != self.layout || chain.max_frames() != self.chain_frames {
+                        self.dispose(Garbage::Chain(chain));
+                        continue;
+                    }
+                    self.adopt(Live { chain, epoch, version, run: 0 });
+                }
+                ToAudio::Field { epoch, gen, field } => {
+                    let target = if self.cur.epoch == epoch {
+                        Some(&self.cur.chain)
+                    } else {
+                        self.next.as_ref().filter(|n| n.epoch == epoch).map(|n| &n.chain)
+                    };
+                    let spent = match target {
+                        Some(c) => c.offer(gen, field),
+                        None => Some(field),
+                    };
+                    if let Some(f) = spent {
+                        self.dispose(Garbage::Field(f));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Let the decks give up the Hi-Fi fields outside the windows the worker keeps filled, so
+    /// their caches hold what the playhead and the loop start need.
+    fn release_fields(&mut self, k: i64, loop_start: i64) {
+        let (prime, ahead) = (self.hist_l.len(), (LOOKAHEAD_S * self.rate) as usize);
+        let cue = self.shared.cue.load(Ordering::Acquire);
+        let window = |src: &FieldSource, off: i64| windows(src, off, [k, loop_start, cue], prime, ahead, KEEP_MARGIN);
+        let tx = &self.tx;
+        let mut spent = |f: AnyField| dispose_via(tx, Garbage::Field(f));
+        self.cur.chain.release_fields(&window, &mut spent);
+        if let Some(n) = self.next.as_ref() {
+            n.chain.release_fields(&window, &mut spent);
+        }
+    }
+
+    /// Bring in new decks: primed with the recent input at the tape's position, then crossfaded.
+    fn adopt(&mut self, mut live: Live) {
+        if let Some(k) = self.expected {
+            let rec = self.rec_gain;
+            let hist = (&self.hist_l[..], &self.hist_r[..]);
+            Self::prime_chain(&mut live.chain, hist, self.hist_pos, k, (&mut self.prime_l, &mut self.prime_r, &mut self.junk_l, &mut self.junk_r), rec);
+        }
+        if let Some(old) = self.next.replace(live) {
+            self.dispose(Garbage::Chain(old.chain));
+        }
+    }
+
+    /// Offline: build new decks here, at the block where the setting changed.
+    fn rebuild_here(&mut self) {
+        let v = self.shared.version();
+        let latest = self.next.as_ref().map_or(self.cur.version, |n| n.version);
+        if v == latest {
+            return;
+        }
+        let s = force_layout(self.shared.settings(), self.layout);
+        if let Ok(mut chain) = Chain::new(&s, self.rate, self.chain_frames) {
+            chain.set_field_cache_capacity(FIELD_CACHE);
+            let epoch = self.next_epoch;
+            self.next_epoch += 1;
+            self.adopt(Live { chain: Box::new(chain), epoch, version: v, run: 0 });
+        }
+    }
+
+    /// Send something to the worker to be dropped there.
+    fn dispose(&self, g: Garbage) {
+        dispose_via(&self.tx, g);
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        self.shared.latency.store(0, Ordering::Release);
+        self.shared.rate.store(0, Ordering::Release);
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+        self.shared.stop.store(false, Ordering::Release);
+    }
+}
+
+/// The settings with the layout of the decks in use (generations, machine, line, copy).
+fn force_layout(mut s: Settings, layout: [usize; 4]) -> Settings {
+    s.v[params::GENERATIONS] = layout[0] as f64;
+    s.v[params::FORMAT] = layout[1] as f64;
+    s.v[params::PHONE_LINE] = layout[2] as f64;
+    s.v[params::COPY_ONTO] = layout[3] as f64;
+    s
+}
+
+/// Send `g` to the worker to be dropped there; if its queue is full, drop it here.
+fn dispose_via(tx: &SyncSender<ToWorker>, g: Garbage) {
+    if let Err(TrySendError::Full(ToWorker::Dispose(g))) = tx.try_send(ToWorker::Dispose(g)) {
+        drop(g);
+    }
+}
+
+/// The fields a generation (`off` samples behind) reads from the prime before each of `places`
+/// (the playhead, the loop start, the parked position; `i64::MIN` for none) to `ahead` samples
+/// past it, widened by `margin` fields.
+fn windows(src: &FieldSource, off: i64, places: [i64; 3], prime: usize, ahead: usize, margin: i64) -> Windows {
+    places.map(|p| {
+        (p != i64::MIN).then(|| {
+            let r = src.fields_for(p - off - prime as i64, prime + ahead);
+            *r.start() - margin..=*r.end() + margin
+        })
+    })
+}
+
+/// Offer `chain` the fields around programme position `at` (and the prime before it), and note
+/// in `sent` which ones it now has.
+fn warm(chain: &Chain, sources: &[Option<FieldSource>], offsets: &[i64], at: i64, prime: usize, ahead: f64, sent: &mut [BTreeSet<i64>]) {
+    for (g, src) in sources.iter().enumerate() {
+        if let Some(src) = src {
+            for n in src.fields_for(at - offsets[g] - prime as i64, prime + ahead as usize) {
+                if sent[g].insert(n) {
+                    drop(chain.offer(g, src.compute(n)));
+                }
+            }
+        }
+    }
+}
+
+/// The fields one chain needs, and which ones have been sent.
+struct Tracked {
+    epoch: u64,
+    sources: Vec<Option<FieldSource>>,
+    offsets: Vec<i64>,
+    sent: Vec<BTreeSet<i64>>,
+}
+
+struct Worker {
+    shared: Arc<Shared>,
+    rx: Receiver<ToWorker>,
+    tx: SyncSender<ToAudio>,
+    rate: f64,
+    chain_frames: usize,
+    layout: [usize; 4],
+    prime: usize,
+    next_epoch: u64,
+    tracked: Option<Tracked>,
+    seen_version: u64,
+    seen_at: Instant,
+    built_version: u64,
+    last_build: Instant,
+}
+
+impl Worker {
+    fn run(mut self) {
+        while !self.shared.stop.load(Ordering::Acquire) {
+            let mut busy = false;
+            while let Ok(m) = self.rx.try_recv() {
+                busy = true;
+                match m {
+                    ToWorker::Track { epoch, sources, offsets, sent } => {
+                        self.tracked = Some(Tracked { epoch, sources, offsets, sent });
+                    }
+                    ToWorker::Dispose(g) => drop(g),
+                }
+            }
+            if !self.shared.offline() {
+                busy |= self.maybe_build();
+            }
+            busy |= self.prefetch();
+            if !busy {
+                std::thread::sleep(IDLE);
+            }
+        }
+    }
+
+    /// Build new decks once the settings have settled (or have kept changing for a while).
+    fn maybe_build(&mut self) -> bool {
+        let v = self.shared.version();
+        let now = Instant::now();
+        if v != self.seen_version {
+            self.seen_version = v;
+            self.seen_at = now;
+        }
+        if self.built_version == self.seen_version {
+            return false;
+        }
+        if now - self.seen_at < DEBOUNCE && now - self.last_build < MAX_WAIT {
+            return false;
+        }
+        self.last_build = now;
+        let v = self.seen_version;
+        // the latency is fixed until the host restarts the plugin
+        let s = force_layout(self.shared.settings(), self.layout);
+        let mut chain = match Chain::new(&s, self.rate, self.chain_frames) {
+            Ok(c) => c,
+            Err(_) => {
+                self.built_version = v;
+                return true;
+            }
+        };
+        chain.set_field_cache_capacity(FIELD_CACHE);
+        let sources = chain.field_sources();
+        let offsets: Vec<i64> = (0..chain.stages()).map(|g| chain.offset(g)).collect();
+        let mut sent = vec![BTreeSet::new(); sources.len()];
+        for place in [&self.shared.position, &self.shared.cue] {
+            let at = place.load(Ordering::Acquire);
+            if at != i64::MIN {
+                warm(&chain, &sources, &offsets, at, self.prime, LOOKAHEAD_S * self.rate, &mut sent);
+            }
+        }
+        let epoch = self.next_epoch;
+        self.next_epoch += 1;
+        if self.tx.try_send(ToAudio::Chain { epoch, version: v, chain: Box::new(chain) }).is_ok() {
+            self.built_version = v;
+            self.tracked = Some(Tracked { epoch, sources, offsets, sent });
+        }
+        true
+    }
+
+    /// Compute the next few fields the tracked chain will need, nearest the playhead first.
+    fn prefetch(&mut self) -> bool {
+        let Some(t) = self.tracked.as_mut() else { return false };
+        let places = [
+            self.shared.position.load(Ordering::Acquire),
+            self.shared.loop_start.load(Ordering::Acquire),
+            self.shared.cue.load(Ordering::Acquire),
+        ];
+        let ahead = (LOOKAHEAD_S * self.rate) as usize;
+        let mut computed = 0;
+        for (g, src) in t.sources.iter().enumerate() {
+            let Some(src) = src else { continue };
+            let ws = windows(src, t.offsets[g], places, self.prime, ahead, 0);
+            // forget fields the decks have given up (outside the kept margin), so they are computed again on return
+            let kept = windows(src, t.offsets[g], places, self.prime, ahead, FORGET_MARGIN);
+            t.sent[g].retain(|n| kept.iter().flatten().any(|r| r.contains(n)));
+            for w in ws.iter().flatten() {
+                for n in w.clone() {
+                    if computed >= FIELDS_PER_ROUND {
+                        return true;
+                    }
+                    if t.sent[g].contains(&n) {
+                        continue;
+                    }
+                    let field = src.compute(n);
+                    match self.tx.try_send(ToAudio::Field { epoch: t.epoch, gen: g, field }) {
+                        Ok(()) => {
+                            t.sent[g].insert(n);
+                            computed += 1;
+                        }
+                        Err(_) => return true,
+                    }
+                }
+            }
+        }
+        computed > 0
+    }
+}

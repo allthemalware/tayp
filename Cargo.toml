@@ -1,0 +1,34 @@
+[package]
+name = "tayp"
+version = "0.1.0-alpha.1"
+edition = "2021"
+license-file = "LICENSE"
+description = "Early build of Tayp, a CLAP audio plugin of tape machines as physical models (VHS, compact cassette, microcassette, open reel, the telephone line before an answering machine)"
+publish = false
+
+[lib]
+# cdylib is the plugin a host loads (rename the built library to `.clap`); rlib lets the tests drive it
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vhsphys-core = { git = "https://github.com/allthemalware/vhs-phys" }
+clap-sys = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+# the editor: a window inside the host's, drawn in software
+baseview = "0.4.2"
+softbuffer = { version = "0.4", default-features = false, features = ["x11"] }
+tiny-skia = "0.11"
+fontdue = "0.9"
+raw-window-handle = "0.6"
+keyboard-types = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = false
+
+[profile.dev]
+opt-level = 1
