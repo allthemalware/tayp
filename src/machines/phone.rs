@@ -164,6 +164,14 @@ fn codec_kernel(tau: f64) -> f64 {
     2.0 * CODEC_HZ / CODEC_RATE * sinc(x) * w
 }
 
+fn gcd(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        a.abs()
+    } else {
+        gcd(b, a % b)
+    }
+}
+
 /// The 8 kHz codec between the loops, run on the host's sample grid.
 struct Codec {
     rate: f64,
@@ -175,6 +183,12 @@ struct Codec {
     /// Next 8 kHz sample to code, and the host latency.
     next_n: i64,
     latency: usize,
+    /// At a whole-number host rate `R`, the offset between host sample `k` and codec sample
+    /// `n` is `(8000 k - n R) / R` codec samples exactly, and `8000 k - n R` is a multiple of
+    /// `g = gcd(8000, R)`: the kernel at every offset that can occur, indexed by
+    /// `(8000 k - n R) / g + mid`, with `(R, g, mid)`. `None` at other rates (the kernel is
+    /// then interpolated from `table` for each tap).
+    exact: Option<(Vec<f32>, i64, i64, i64)>,
 }
 
 impl Codec {
@@ -183,7 +197,17 @@ impl Codec {
         let table = (0..n).map(|i| codec_kernel(i as f64 / KERNEL_OVER as f64 - CODEC_HALF) as f32).collect();
         let latency = (2.0 * CODEC_HALF / CODEC_RATE * rate).ceil() as usize + 2;
         let ring = (latency * 2 + 4096).next_power_of_two();
-        Self { rate, table, input: vec![0.0; ring], coded: vec![0.0; 1024], next_n: i64::MIN, latency }
+        let mut c = Self { rate, table, input: vec![0.0; ring], coded: vec![0.0; 1024], next_n: i64::MIN, latency, exact: None };
+        let r = rate.round() as i64;
+        if (rate - r as f64).abs() < 1e-9 && r > 0 {
+            let g = gcd(CODEC_RATE as i64, r);
+            let mid = (CODEC_HALF as i64 * r) / g + 1;
+            if mid < 1 << 16 {
+                let k: Vec<f32> = (0..=2 * mid).map(|i| c.kernel(((i - mid) * g) as f64 / r as f64) as f32).collect();
+                c.exact = Some((k, r, g, mid));
+            }
+        }
+        c
     }
 
     fn kernel(&self, tau: f64) -> f64 {
@@ -209,9 +233,17 @@ impl Codec {
         let (k0, k1) = ((centre - reach).ceil() as i64, (centre + reach).floor() as i64);
         let mask = self.input.len() - 1;
         let mut acc = 0.0;
-        for k in k0..=k1 {
-            let tau = (k as f64 / self.rate - n as f64 / CODEC_RATE) * CODEC_RATE;
-            acc += self.input[(k as usize) & mask] as f64 * self.kernel(tau);
+        if let Some((tab, r, g, mid)) = &self.exact {
+            let c = CODEC_RATE as i64;
+            for k in k0..=k1 {
+                let j = (c * k - n * r) / g + mid;
+                acc += self.input[(k as usize) & mask] as f64 * tab[j as usize] as f64;
+            }
+        } else {
+            for k in k0..=k1 {
+                let tau = (k as f64 / self.rate - n as f64 / CODEC_RATE) * CODEC_RATE;
+                acc += self.input[(k as usize) & mask] as f64 * self.kernel(tau);
+            }
         }
         // the kernel is per 8 kHz sample; summed over host samples it needs 8000 / rate
         let s = acc * CODEC_RATE / self.rate;
@@ -236,8 +268,16 @@ impl Codec {
         }
         let cm = self.coded.len() - 1;
         let mut acc = 0.0;
-        for n in n0..=n1 {
-            acc += self.coded[(n as usize) & cm] as f64 * self.kernel(t * CODEC_RATE - n as f64);
+        if let Some((tab, r, g, mid)) = &self.exact {
+            let ck = CODEC_RATE as i64 * (k - self.latency as i64);
+            for n in n0..=n1 {
+                let j = (ck - n * r) / g + mid;
+                acc += self.coded[(n as usize) & cm] as f64 * tab[j as usize] as f64;
+            }
+        } else {
+            for n in n0..=n1 {
+                acc += self.coded[(n as usize) & cm] as f64 * self.kernel(t * CODEC_RATE - n as f64);
+            }
         }
         acc as f32
     }
