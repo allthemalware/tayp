@@ -933,6 +933,7 @@ dependencies = [
  "clap-sys",
  "fontdue",
  "keyboard-types",
+ "libc",
  "raw-window-handle",
  "serde",
  "serde_json",
