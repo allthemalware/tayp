@@ -18,7 +18,7 @@ use super::transport::Transport;
 use super::{Fir, CHUNK};
 use vhsphys_core::dsp::Biquad;
 use vhsphys_core::rng::Rng;
-use vhsphys_core::tape_audio::{alpha_of, read_delayed, Alc, NoiseGen, SpacingLoss};
+use vhsphys_core::tape_audio::{alpha_of, read_delayed, spacing_taps, Alc, NoiseGen};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
@@ -234,7 +234,7 @@ pub struct TapeDeck {
     play: Transport,
     max_dev: f64,
     base_delay: usize,
-    loss: SpacingLoss,
+    loss: DropoutLoss,
     defect_density: f64,
     hum: Vec<(f64, f64, f64)>,
     chan: Vec<Chan>,
@@ -367,7 +367,7 @@ impl TapeDeck {
         // dropouts: the debris lift's loss rate covers up to `LIFT_MAX_UM` at this speed
         let alpha_max = alpha_of(LIFT_MAX_UM, rate, v);
         let drop_half = ((6.0 * alpha_max).ceil() as usize).clamp(24, 160);
-        let loss = SpacingLoss::new(0.0, drop_half, alpha_max / 7.0);
+        let loss = DropoutLoss::new(drop_half, alpha_max / 7.0);
         let defect_density = 0.004 * (1.5 - p.tape_quality) * (1.0 + 6.0 * ageing);
 
         // supply hum from the same supply model as the VHS deck
@@ -672,8 +672,7 @@ impl TapeDeck {
             s.buf.extend_from_slice(&s.w);
             let dirty = self.defects(st.band, n0 - half_drop as i64, len, &mut s);
             if dirty {
-                let dirt = Some((&s.alpha[..], &s.cover32[..]));
-                self.loss.apply(&s.buf, dirt, &mut s.c);
+                self.loss.apply(&s.buf, &s.alpha, &s.cover32, &mut s.c);
                 for (v, m) in s.c.iter_mut().zip(&s.mag) {
                     *v *= m;
                 }
@@ -708,6 +707,60 @@ impl TapeDeck {
         }
         self.chan = chans;
         self.scratch = s;
+    }
+}
+
+/// The spacing loss of debris on a clean head, as `vhsphys_core::tape_audio::SpacingLoss` with no
+/// permanent loss (`alpha_static = 0`), whose nodes and taps it repeats: node 0 is then the
+/// identity, so a sample nothing touches is the input itself, and only the touched samples pay
+/// for the filters.
+struct DropoutLoss {
+    half: usize,
+    nodes: Vec<f64>,
+    taps: Vec<Vec<f32>>,
+    dot: fn(&[f32], &[f32]) -> f32,
+}
+
+impl DropoutLoss {
+    /// `SpacingLoss`'s node spacing (`ALPHA_FIRST`, `ALPHA_RATIO`, `ALPHA_MAX` in vhs-phys).
+    const FIRST: f64 = 0.04;
+    const RATIO: f64 = 1.6;
+    const MAX: f64 = 7.0;
+
+    fn new(half: usize, scale: f64) -> Self {
+        let mut nodes = vec![0.0];
+        let mut a = Self::FIRST * scale;
+        while a < Self::MAX * scale * Self::RATIO.sqrt() {
+            nodes.push(a);
+            a *= Self::RATIO;
+        }
+        let taps = nodes.iter().map(|e| spacing_taps(*e, half)).collect();
+        Self { half, nodes, taps, dot: super::dot_fn() }
+    }
+
+    /// As `SpacingLoss::apply` with `dirt`: `x` holds `2 half` past samples and the new ones.
+    fn apply(&self, x: &[f32], extra: &[f32], cover: &[f32], out: &mut [f32]) {
+        let len = 2 * self.half + 1;
+        for (i, o) in out.iter_mut().enumerate() {
+            let clean = x[i + self.half];
+            let (e, c) = (extra[i] as f64, cover[i]);
+            *o = if e <= 0.0 || c <= 0.0 {
+                clean
+            } else {
+                let win = &x[i..i + len];
+                let j = match self.nodes.iter().position(|n| *n > e) {
+                    None => self.nodes.len() - 1,
+                    Some(j) => j - 1,
+                };
+                let lossy = if j + 1 >= self.nodes.len() {
+                    (self.dot)(&self.taps[j], win)
+                } else {
+                    let w = ((e - self.nodes[j]) / (self.nodes[j + 1] - self.nodes[j])) as f32;
+                    (1.0 - w) * (self.dot)(&self.taps[j], win) + w * (self.dot)(&self.taps[j + 1], win)
+                };
+                clean + c * (lossy - clean)
+            };
+        }
     }
 }
 
