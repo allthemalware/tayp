@@ -160,6 +160,71 @@ impl Shared {
     }
 }
 
+/// The recent input, as the decks take it (times the record level), with each frame's
+/// programme position: written by the audio thread, read by the worker to prime new decks.
+/// A ring of atomics: the worker checks that what it read was not overwritten meanwhile.
+struct InputRing {
+    l: Vec<AtomicU32>,
+    r: Vec<AtomicU32>,
+    pos: Vec<AtomicI64>,
+    /// Frames written so far.
+    written: AtomicU64,
+}
+
+impl InputRing {
+    fn new(frames: usize) -> Self {
+        let n = frames.next_power_of_two();
+        Self {
+            l: (0..n).map(|_| AtomicU32::new(0)).collect(),
+            r: (0..n).map(|_| AtomicU32::new(0)).collect(),
+            pos: (0..n).map(|_| AtomicI64::new(i64::MIN)).collect(),
+            written: AtomicU64::new(0),
+        }
+    }
+
+    /// Append frames `k ..` (audio thread).
+    fn push(&self, l: &[f32], r: &[f32], k: i64, rec0: f32, rec1: f32) {
+        let mask = self.l.len() - 1;
+        let mut w = self.written.load(Ordering::Relaxed);
+        // the gain as `Chain::process` ramps it
+        let step = (rec1 - rec0) / l.len().max(1) as f32;
+        for (i, (a, b)) in l.iter().zip(r).enumerate() {
+            let g = rec0 + step * i as f32;
+            let j = w as usize & mask;
+            self.l[j].store((a * g).to_bits(), Ordering::Relaxed);
+            self.r[j].store((b * g).to_bits(), Ordering::Relaxed);
+            self.pos[j].store(k + i as i64, Ordering::Relaxed);
+            w += 1;
+        }
+        self.written.store(w, Ordering::Release);
+    }
+
+    /// The last `n` frames, if they are one unbroken stretch of the programme: their first
+    /// position (worker).
+    fn latest(&self, n: usize, l: &mut Vec<f32>, r: &mut Vec<f32>) -> Option<i64> {
+        let mask = self.l.len() - 1;
+        let w = self.written.load(Ordering::Acquire);
+        if n == 0 || w < n as u64 || n > self.l.len() / 2 {
+            return None;
+        }
+        l.clear();
+        r.clear();
+        let first = w - n as u64;
+        let p0 = self.pos[first as usize & mask].load(Ordering::Relaxed);
+        for (i, f) in (first..w).enumerate() {
+            let j = f as usize & mask;
+            if self.pos[j].load(Ordering::Relaxed) != p0 + i as i64 {
+                return None;
+            }
+            l.push(f32::from_bits(self.l[j].load(Ordering::Relaxed)));
+            r.push(f32::from_bits(self.r[j].load(Ordering::Relaxed)));
+        }
+        // nothing read may have been overwritten while it was read
+        let after = self.written.load(Ordering::Acquire);
+        (after - first <= self.l.len() as u64).then_some(p0)
+    }
+}
+
 /// The host's transport for one block.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Transport {
@@ -171,8 +236,9 @@ pub struct Transport {
 }
 
 enum ToAudio {
-    /// New decks, and a spare copy of them for loop wraps (epoch `epoch | SPARE`).
-    Chain { epoch: u64, version: u64, chain: Box<Chain>, spare: Option<Box<Chain>> },
+    /// New decks, and a spare copy of them for loop wraps (epoch `epoch | SPARE`). The worker
+    /// has primed the decks with the input up to programme position `primed_to`, when it could.
+    Chain { epoch: u64, version: u64, chain: Box<Chain>, spare: Option<Box<Chain>>, primed_to: Option<i64> },
     Field { epoch: u64, gen: usize, field: AnyField },
 }
 
@@ -196,6 +262,8 @@ struct Live {
     version: u64,
     /// Samples since it took over (the crossfade position for an incoming chain).
     run: usize,
+    /// Programme position the worker primed it to.
+    primed_to: Option<i64>,
 }
 
 pub struct Engine {
@@ -214,6 +282,10 @@ pub struct Engine {
     next_spare: Option<Live>,
     /// Where the spare has been fed up to (its programme position), while it is being fed.
     fed: Option<i64>,
+    /// The input for the worker's priming, and where the present unbroken stretch of the
+    /// programme began (the last jump).
+    ring: Arc<InputRing>,
+    run_start: i64,
     /// The host's loop, samples (`i64::MIN`: none).
     loop_start: i64,
     loop_end: i64,
@@ -272,6 +344,7 @@ impl Engine {
             }
         }
 
+        let ring = Arc::new(InputRing::new(4 * (prime + max_frames)));
         let (tx_w, rx_w) = sync_channel(TO_WORKER);
         let (tx_a, rx_a) = sync_channel(TO_AUDIO);
         tx_w.send(ToWorker::Track { epoch: SPARE, sources: sources.clone(), offsets: offsets.clone(), sent: spare_sent }).map_err(|e| e.to_string())?;
@@ -286,6 +359,11 @@ impl Engine {
             prime,
             next_epoch: 1,
             tracked: [None, None],
+            ring: ring.clone(),
+            prime_l: Vec::with_capacity(prime),
+            prime_r: Vec::with_capacity(prime),
+            junk_l: vec![0.0; chain_frames],
+            junk_r: vec![0.0; chain_frames],
             seen_version: version,
             seen_at: Instant::now(),
             built_version: version,
@@ -300,11 +378,13 @@ impl Engine {
             max_frames,
             chain_frames,
             layout,
-            cur: Live { chain, epoch: 0, version, run: 0 },
+            cur: Live { chain, epoch: 0, version, run: 0, primed_to: None },
             next: None,
-            spare: Some(Live { chain: spare, epoch: SPARE, version, run: 0 }),
+            spare: Some(Live { chain: spare, epoch: SPARE, version, run: 0, primed_to: None }),
             next_spare: None,
             fed: None,
+            ring,
+            run_start: i64::MIN,
             loop_start: i64::MIN,
             loop_end: i64::MIN,
             xl: vec![0.0; max_frames],
@@ -351,6 +431,7 @@ impl Engine {
             n.chain.restart();
         }
         self.fed = None;
+        self.run_start = i64::MIN;
         self.hist_l.iter_mut().for_each(|v| *v = 0.0);
         self.hist_r.iter_mut().for_each(|v| *v = 0.0);
         self.expected = None;
@@ -381,6 +462,9 @@ impl Engine {
         self.release_fields(k, loop_start);
         if self.shared.offline() {
             self.rebuild_here();
+        }
+        if self.expected != Some(k) {
+            self.run_start = k;
         }
         if self.expected.is_some_and(|e| e != k) {
             // a jump: the tape is now elsewhere, and the input before it is the run-up. At the
@@ -433,6 +517,7 @@ impl Engine {
         let (rec0, out0) = (self.rec_gain, self.out_gain);
         let (rec1, out1) = (params::gain(self.shared.get(RECORD_LEVEL)), params::gain(self.shared.get(OUTPUT_LEVEL)));
         self.feed_spare(left, right, k, rec0, rec1);
+        self.ring.push(left, right, k, rec0, rec1);
         // The worker keeps the Hi-Fi fields ready around the playhead. Where it has not (a jump
         // to a place it was not watching, or a machine too busy to run it), computing them here
         // would allocate and take tens of milliseconds, so the block is a dropout and the decks
@@ -593,7 +678,7 @@ impl Engine {
     fn receive(&mut self) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
-                ToAudio::Chain { epoch, version, chain, spare } => {
+                ToAudio::Chain { epoch, version, chain, spare, primed_to } => {
                     if self.shared.offline() || chain.layout() != self.layout || chain.max_frames() != self.chain_frames {
                         self.dispose(Garbage::Chain(chain));
                         if let Some(s) = spare {
@@ -601,8 +686,8 @@ impl Engine {
                         }
                         continue;
                     }
-                    let spare = spare.map(|chain| Live { chain, epoch: epoch | SPARE, version, run: 0 });
-                    self.adopt(Live { chain, epoch, version, run: 0 }, spare);
+                    let spare = spare.map(|chain| Live { chain, epoch: epoch | SPARE, version, run: 0, primed_to: None });
+                    self.adopt(Live { chain, epoch, version, run: 0, primed_to }, spare);
                 }
                 ToAudio::Field { epoch, gen, field } => {
                     let target = [Some(&self.cur), self.next.as_ref(), self.spare.as_ref(), self.next_spare.as_ref()]
@@ -640,11 +725,43 @@ impl Engine {
     fn adopt(&mut self, mut live: Live, spare: Option<Live>) {
         if let Some(k) = self.expected {
             let rec = self.rec_gain;
-            let hist = (&self.hist_l[..], &self.hist_r[..]);
-            // the worker filled this chain's fields around where the tape was; if it has moved
-            // beyond them (a worker starved of time) the new decks start unprimed, which is a
-            // brief blemish in the crossfade
-            Self::prime_chain(&mut live.chain, hist, self.hist_pos, k, (&mut self.prime_l, &mut self.prime_r, &mut self.junk_l, &mut self.junk_r), rec, !self.shared.offline());
+            let enforce = !self.shared.offline();
+            let p = self.hist_l.len() as i64;
+            // The worker primed the decks with the input up to `q`: they only need the input
+            // since, if the programme has run on unbroken from before the worker's stretch.
+            let caught_up = match live.primed_to {
+                Some(q) if q <= k && k - q <= p && self.run_start != i64::MIN && q - p >= self.run_start => {
+                    let m = (k - q) as usize;
+                    if m == 0 {
+                        true
+                    } else if enforce && !live.chain.ready(q, m) {
+                        false
+                    } else {
+                        let at = (self.hist_pos + self.hist_l.len() - m) % self.hist_l.len();
+                        for i in 0..m {
+                            let j = (at + i) % self.hist_l.len();
+                            self.prime_l[i] = self.hist_l[j];
+                            self.prime_r[i] = self.hist_r[j];
+                        }
+                        let step = live.chain.max_frames();
+                        let mut done = 0;
+                        while done < m {
+                            let n = (m - done).min(step);
+                            live.chain.process(&self.prime_l[done..done + n], &self.prime_r[done..done + n], &mut self.junk_l[..n], &mut self.junk_r[..n], q + done as i64, rec, rec);
+                            done += n;
+                        }
+                        true
+                    }
+                }
+                _ => false,
+            };
+            if !caught_up {
+                let hist = (&self.hist_l[..], &self.hist_r[..]);
+                // the worker filled this chain's fields around where the tape was; if it has moved
+                // beyond them (a worker starved of time) the new decks start unprimed, which is a
+                // brief blemish in the crossfade
+                Self::prime_chain(&mut live.chain, hist, self.hist_pos, k, (&mut self.prime_l, &mut self.prime_r, &mut self.junk_l, &mut self.junk_r), rec, enforce);
+            }
         }
         if let Some(old) = self.next.replace(live) {
             self.dispose(Garbage::Chain(old.chain));
@@ -669,9 +786,9 @@ impl Engine {
             self.next_epoch += 1;
             let spare = Chain::new(&s, self.rate, self.chain_frames).ok().map(|mut c| {
                 c.set_field_cache_capacity(FIELD_CACHE);
-                Live { chain: Box::new(c), epoch: epoch | SPARE, version: v, run: 0 }
+                Live { chain: Box::new(c), epoch: epoch | SPARE, version: v, run: 0, primed_to: None }
             });
-            self.adopt(Live { chain: Box::new(chain), epoch, version: v, run: 0 }, spare);
+            self.adopt(Live { chain: Box::new(chain), epoch, version: v, run: 0, primed_to: None }, spare);
         }
     }
 
@@ -754,6 +871,12 @@ struct Worker {
     next_epoch: u64,
     /// The chain whose fields the worker keeps ready, and its spare.
     tracked: [Option<Tracked>; 2],
+    /// The audio thread's recent input, and buffers to prime new decks with it.
+    ring: Arc<InputRing>,
+    prime_l: Vec<f32>,
+    prime_r: Vec<f32>,
+    junk_l: Vec<f32>,
+    junk_r: Vec<f32>,
     seen_version: u64,
     seen_at: Instant,
     built_version: u64,
@@ -826,10 +949,13 @@ impl Worker {
                 }
             }
         }
+        // prime the decks here with the latest input, so the audio thread only catches up the
+        // few blocks played since
+        let primed_to = self.prime_here(&mut chain);
         let epoch = self.next_epoch;
         self.next_epoch += 1;
         let has_spare = spare.is_some();
-        if self.tx.try_send(ToAudio::Chain { epoch, version: v, chain: Box::new(chain), spare: spare.map(Box::new) }).is_ok() {
+        if self.tx.try_send(ToAudio::Chain { epoch, version: v, chain: Box::new(chain), spare: spare.map(Box::new), primed_to }).is_ok() {
             self.built_version = v;
             self.tracked[1] = has_spare.then(|| Tracked { epoch: epoch | SPARE, sources: sources.clone(), offsets: offsets.clone(), sent: spare_sent });
             self.tracked[0] = Some(Tracked { epoch, sources, offsets, sent });
@@ -838,6 +964,21 @@ impl Worker {
     }
 
     /// Compute the next few fields the tracked chain will need, nearest the playhead first.
+    /// Run the last `prime` frames of input through `chain`; the programme position it is then
+    /// at, or `None` when the input was not one unbroken stretch (a jump within it).
+    fn prime_here(&mut self, chain: &mut Chain) -> Option<i64> {
+        let start = self.ring.latest(self.prime, &mut self.prime_l, &mut self.prime_r)?;
+        let step = chain.max_frames();
+        let mut done = 0;
+        while done < self.prime {
+            let n = (self.prime - done).min(step);
+            // the ring holds the input times the record level already
+            chain.process(&self.prime_l[done..done + n], &self.prime_r[done..done + n], &mut self.junk_l[..n], &mut self.junk_r[..n], start + done as i64, 1.0, 1.0);
+            done += n;
+        }
+        Some(start + self.prime as i64)
+    }
+
     /// The chain playing comes first, around the playhead, the loop start and the parked place;
     /// the other of the pair (the spare, or the chain a wrap swapped out) then only around the
     /// loop start, where it is fed and takes over.
