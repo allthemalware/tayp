@@ -159,17 +159,32 @@ When the transport is stopped or the switch is off, the tape runs on from where 
 
 A change to anything but the levels, the timeline switch or the preset selector needs new machines.
 A worker thread builds them 25 ms after the last change (at least every 120 ms while automation
-keeps moving), fills their Hi-Fi fields, and hands them over; the audio thread primes them with the
-recent input and crossfades over 30 ms. The levels ramp over one block. With the host's render
-mode set to offline, the machines are built on the audio thread at the block where the setting
-changes, so a bounce with automation is the same every time.
+keeps moving), fills their Hi-Fi fields, primes them with the last stretch of input the audio thread
+left for it (a ring of the recent input, times the record level, with its programme positions), and
+hands them over. The audio thread runs them through the few blocks played since and crossfades over
+30 ms; where the programme jumped in the meantime it primes them itself, as on a jump. The levels
+ramp over one block. With the host's render mode set to offline, the machines are built and primed
+on the audio thread at the block where the setting changes, so a bounce with automation is the same
+every time.
+
+## Loops
+
+When the host reports where its loop ends, a spare copy of the machines is fed, during the last
+stretch of each pass (the prime's length), the input the jump back would prime the machines with,
+at the place before the loop start. At the jump the spare takes over and the old machines become
+the next spare, so the block of the jump costs what any other block does. Any split of the stream
+gives the same output, so this is bit for bit what priming at the jump gives (a test compares both
+on a cassette, a digital answering machine and two generations of Hi-Fi), as long as the record
+level is not automated across the loop end. The worker keeps the spare's Hi-Fi fields around the
+loop start, after the playing machines'. A loop shorter than the prime, new machines fading in,
+missing fields or a jump that does not leave from the loop end fall back to priming at the jump.
 
 ## Realtime
 
 The audio thread allocates and frees nothing: buffers are sized when the plugin is activated, old
 machines and spent Hi-Fi fields go back to the worker to be dropped there (`tests/no_alloc.rs`
 counts the audio thread's allocations on a Hi-Fi path with two generations, a digital answering
-machine and a reel copied to cassette, over loop jumps and a change of setting).
+machine and a reel copied to cassette, over loop wraps taken by the spare and a change of setting).
 
 The Hi-Fi carrier level of a field needs the tape's roughness walk along the whole track, about
 1 ms of work, once per field per generation. The worker computes the fields half a second ahead of
@@ -180,24 +195,27 @@ The plugin does not: the blocks are a dropout, silence, until the worker has the
 milliseconds), and the decks are primed again then. An offline render computes them on the audio
 thread, so a bounce is exact. `tests/no_alloc.rs` covers the jump.
 
-Measured on one thread of a desktop processor at 48 kHz, paced at real time, with a 3 s loop and a
-change of setting (the worst block is a loop wrap or a change, which primes the whole path):
+`cargo run --release --example bench` plays each path through the engine at real pace on one
+thread at 48 kHz, round a 3 s loop whose end the host reports, with one change of setting, and
+times the audio thread's CPU time per block as a share of the block's duration. On a 4-core cloud
+machine, before the spare and the worker's priming (and the other savings: an AVX dot product for
+the FIRs, the Dolby side chain without `powf` and `tan`, hum from phasors, dropout filters only
+where debris is) and after:
 
-| Path | Latency | 64-frame blocks: mean / worst | 256-frame blocks: worst |
-| --- | --- | --- | --- |
-| VHS linear, 1 generation | 2.0 ms | 6 % / 62 % | |
-| VHS Hi-Fi, 1 generation | 2.0 ms | 10 % / 96 % | 33 % |
-| VHS linear, 5 generations | 10 ms | 32 % / 318 % | |
-| Cassette ("Mixtape, 1991") | 7 ms | 11 % / 158 % | 54 % |
-| Microcassette dictation | 12 ms | 4 % / 49 % | 17 % |
-| VHS Hi-Fi copied to cassette | 9 ms | 16 % / 256 % | 52 % |
-| Reel copied to cassette | 12 ms | 12 % / 165 % | 57 % |
-| Digital answering machine | 25 ms | 18 % / 425 % | 181 % |
-| Cassette, 3 generations, Dolby B | 21 ms | 34 % / 761 % | 184 % |
+| Path | Latency | 64 frames: mean | 64: loop wrap | 64: change | 256: loop wrap | 256: change |
+| --- | --- | --- | --- | --- | --- | --- |
+| VHS linear, 1 generation | 2.0 ms | 2 % / 3 % | 24 % / 2 % | 28 % / 5 % | 6 % / 2 % | 7 % / 4 % |
+| VHS Hi-Fi, 1 generation | 2.0 ms | 4 % / 4 % | 27 % / 4 % | 29 % / 11 % | 12 % / 3 % | 13 % / 5 % |
+| VHS linear, 5 generations | 10 ms | 10 % / 11 % | 111 % / 18 % | 96 % / 27 % | 28 % / 8 % | 47 % / 41 % |
+| Cassette ("Mixtape, 1991") | 7 ms | 4 % / 3 % | 44 % / 4 % | 42 % / 12 % | 10 % / 2 % | 16 % / 5 % |
+| Microcassette dictation | 12 ms | 2 % / 2 % | 15 % / 1 % | 18 % / 5 % | 4 % / 1 % | 6 % / 2 % |
+| VHS Hi-Fi copied to cassette | 9 ms | 6 % / 6 % | 67 % / 6 % | 49 % / 22 % | 16 % / 5 % | 18 % / 12 % |
+| Reel copied to cassette | 12 ms | 4 % / 3 % | 39 % / 3 % | 55 % / 13 % | 17 % / 3 % | 16 % / 4 % |
+| Digital answering machine | 25 ms | 5 % / 5 % | 79 % / 10 % | 159 % / 17 % | 42 % / 5 % | 31 % / 15 % |
+| Cassette, 3 generations, Dolby B | 21 ms | 10 % / 8 % | 195 % / 6 % | 173 % / 22 % | 57 % / 6 % | 48 % / 19 % |
 
-A single machine, or a machine and its copy, plays and loops cleanly with 256-frame buffers; three
-generations of tape or the digital answering machine need 1024 frames for a clean loop wrap (they
-play without jumps at 256).
+A change still runs both sets of machines for the 30 ms of the crossfade. Every path now plays,
+loops and takes changes of setting with 64-frame buffers on such a machine.
 
 The output follows the host's sample rate: the VHS hiss keeps its spectral density and its
 spacing-loss filters their range and length in time at any rate (vhs-phys's `tests/audio_stream.rs` compares
