@@ -47,6 +47,9 @@ const FORGET_MARGIN: i64 = 3;
 const FIELDS_PER_ROUND: usize = 6;
 /// Worker sleep when idle.
 const IDLE: Duration = Duration::from_millis(3);
+/// Marks the epoch of a spare chain: the same decks as the chain of the epoch without it,
+/// built to be fed the end of the host's loop ahead of the jump back (see `Engine::feed_spare`).
+const SPARE: u64 = 1 << 62;
 /// Capacity of the channels between the threads.
 const TO_AUDIO: usize = 1024;
 const TO_WORKER: usize = 4096;
@@ -71,6 +74,13 @@ pub struct Shared {
     peaks: [AtomicU32; 2],
     latency: AtomicU32,
     rate: AtomicU64,
+    /// Loop wraps taken by a spare chain fed ahead of the jump, and wraps that primed the decks
+    /// in the block of the jump (for the tests and the bench).
+    spare_wraps: AtomicU64,
+    primed_wraps: AtomicU64,
+    /// Whether the chain playing is a spare that took over at a wrap (its epoch has `SPARE`):
+    /// the worker fills the playing chain's fields first, and the other's only at the loop start.
+    playing_spare: AtomicBool,
 }
 
 impl Shared {
@@ -86,6 +96,9 @@ impl Shared {
             peaks: [AtomicU32::new(0), AtomicU32::new(0)],
             latency: AtomicU32::new(0),
             rate: AtomicU64::new(0),
+            spare_wraps: AtomicU64::new(0),
+            primed_wraps: AtomicU64::new(0),
+            playing_spare: AtomicBool::new(false),
         }
     }
 
@@ -130,6 +143,12 @@ impl Shared {
         [f32::from_bits(self.peaks[0].swap(0, Ordering::Relaxed)), f32::from_bits(self.peaks[1].swap(0, Ordering::Relaxed))]
     }
 
+    /// Jumps to the loop start taken by a spare chain fed ahead of them, and jumps that primed
+    /// the decks in the block of the jump.
+    pub fn wraps(&self) -> (u64, u64) {
+        (self.spare_wraps.load(Ordering::Relaxed), self.primed_wraps.load(Ordering::Relaxed))
+    }
+
     /// The latency of the running machines, ms (0 when the plugin is not active).
     pub fn latency_ms(&self) -> f64 {
         let rate = f64::from_bits(self.rate.load(Ordering::Acquire));
@@ -145,13 +164,15 @@ impl Shared {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Transport {
     pub playing: bool,
-    /// Song position and loop start, seconds, when the host gives them.
+    /// Song position, loop start and loop end, seconds, when the host gives them.
     pub seconds: Option<f64>,
     pub loop_start: Option<f64>,
+    pub loop_end: Option<f64>,
 }
 
 enum ToAudio {
-    Chain { epoch: u64, version: u64, chain: Box<Chain> },
+    /// New decks, and a spare copy of them for loop wraps (epoch `epoch | SPARE`).
+    Chain { epoch: u64, version: u64, chain: Box<Chain>, spare: Option<Box<Chain>> },
     Field { epoch: u64, gen: usize, field: AnyField },
 }
 
@@ -187,6 +208,15 @@ pub struct Engine {
     layout: [usize; 4],
     cur: Live,
     next: Option<Live>,
+    /// Spare copies of `cur` and `next`, fed the end of the host's loop so that, at the jump back
+    /// to its start, the spare takes over already primed instead of priming in that one block.
+    spare: Option<Live>,
+    next_spare: Option<Live>,
+    /// Where the spare has been fed up to (its programme position), while it is being fed.
+    fed: Option<i64>,
+    /// The host's loop, samples (`i64::MIN`: none).
+    loop_start: i64,
+    loop_end: i64,
     /// Output of the incoming chain during a crossfade.
     xl: Vec<f32>,
     xr: Vec<f32>,
@@ -226,20 +256,25 @@ impl Engine {
         let chain_frames = max_frames.max(prime);
         let mut chain = Box::new(Chain::new(&settings, rate, chain_frames)?);
         chain.set_field_cache_capacity(FIELD_CACHE);
+        let mut spare = Box::new(Chain::new(&settings, rate, chain_frames)?);
+        spare.set_field_cache_capacity(FIELD_CACHE);
         let sources = chain.field_sources();
         let offsets: Vec<i64> = (0..chain.stages()).map(|g| chain.offset(g)).collect();
         // the fields around where the playhead was last time and where the transport is parked,
         // so the first block finds them
         let mut sent = vec![BTreeSet::new(); sources.len()];
-        for place in [&shared.position, &shared.cue] {
+        let mut spare_sent = vec![BTreeSet::new(); sources.len()];
+        for place in [&shared.position, &shared.cue, &shared.loop_start] {
             let at = place.load(Ordering::Acquire);
             if at != i64::MIN {
                 warm(&chain, &sources, &offsets, at, prime, LOOKAHEAD_S * rate, &mut sent);
+                warm(&spare, &sources, &offsets, at, prime, LOOKAHEAD_S * rate, &mut spare_sent);
             }
         }
 
         let (tx_w, rx_w) = sync_channel(TO_WORKER);
         let (tx_a, rx_a) = sync_channel(TO_AUDIO);
+        tx_w.send(ToWorker::Track { epoch: SPARE, sources: sources.clone(), offsets: offsets.clone(), sent: spare_sent }).map_err(|e| e.to_string())?;
         tx_w.send(ToWorker::Track { epoch: 0, sources, offsets, sent }).map_err(|e| e.to_string())?;
         let worker = Worker {
             shared: shared.clone(),
@@ -250,7 +285,7 @@ impl Engine {
             layout,
             prime,
             next_epoch: 1,
-            tracked: None,
+            tracked: [None, None],
             seen_version: version,
             seen_at: Instant::now(),
             built_version: version,
@@ -267,6 +302,11 @@ impl Engine {
             layout,
             cur: Live { chain, epoch: 0, version, run: 0 },
             next: None,
+            spare: Some(Live { chain: spare, epoch: SPARE, version, run: 0 }),
+            next_spare: None,
+            fed: None,
+            loop_start: i64::MIN,
+            loop_end: i64::MIN,
             xl: vec![0.0; max_frames],
             xr: vec![0.0; max_frames],
             hist_l: vec![0.0; prime],
@@ -310,6 +350,7 @@ impl Engine {
         if let Some(n) = self.next.as_mut() {
             n.chain.restart();
         }
+        self.fed = None;
         self.hist_l.iter_mut().for_each(|v| *v = 0.0);
         self.hist_r.iter_mut().for_each(|v| *v = 0.0);
         self.expected = None;
@@ -327,6 +368,14 @@ impl Engine {
             }
         }
         let loop_start = transport.loop_start.map_or(i64::MIN, |s| (s * self.rate).round() as i64);
+        let loop_end = match (loop_start, transport.loop_end) {
+            (i64::MIN, _) | (_, None) => i64::MIN,
+            (_, Some(e)) => (e * self.rate).round() as i64,
+        };
+        if (loop_start, loop_end) != (self.loop_start, self.loop_end) {
+            self.fed = None;
+        }
+        (self.loop_start, self.loop_end) = (loop_start, loop_end);
         self.shared.loop_start.store(loop_start, Ordering::Release);
         self.receive();
         self.release_fields(k, loop_start);
@@ -334,11 +383,25 @@ impl Engine {
             self.rebuild_here();
         }
         if self.expected.is_some_and(|e| e != k) {
-            // a jump: the tape is now elsewhere, and the input before it is the run-up; if the
-            // fields there are not ready the blocks wait for them (see `block`)
-            if !self.prime(k) {
-                self.stalled = true;
+            // a jump: the tape is now elsewhere, and the input before it is the run-up. At the
+            // end of the host's loop a spare fed that run-up ahead of time takes over; otherwise
+            // the decks are primed here. If the fields there are not ready the blocks wait for
+            // them (see `block`).
+            if self.spare_ready_for(k) {
+                let spare = self.spare.as_mut().unwrap();
+                std::mem::swap(&mut self.cur, spare);
+                self.shared.playing_spare.store(self.cur.epoch & SPARE != 0, Ordering::Release);
+                self.stalled = false;
+                self.shared.spare_wraps.fetch_add(1, Ordering::Relaxed);
+            } else {
+                if k == loop_start && loop_start != i64::MIN {
+                    self.shared.primed_wraps.fetch_add(1, Ordering::Relaxed);
+                }
+                if !self.prime(k) {
+                    self.stalled = true;
+                }
             }
+            self.fed = None;
         }
         let mut done = 0;
         while done < n {
@@ -369,6 +432,7 @@ impl Engine {
         let n = left.len();
         let (rec0, out0) = (self.rec_gain, self.out_gain);
         let (rec1, out1) = (params::gain(self.shared.get(RECORD_LEVEL)), params::gain(self.shared.get(OUTPUT_LEVEL)));
+        self.feed_spare(left, right, k, rec0, rec1);
         // The worker keeps the Hi-Fi fields ready around the playhead. Where it has not (a jump
         // to a place it was not watching, or a machine too busy to run it), computing them here
         // would allocate and take tens of milliseconds, so the block is a dropout and the decks
@@ -404,6 +468,12 @@ impl Engine {
             if next.run >= self.xfade {
                 let old = std::mem::replace(&mut self.cur, self.next.take().unwrap());
                 self.dispose(Garbage::Chain(old.chain));
+                // the spare of the old decks goes with them
+                if let Some(old) = std::mem::replace(&mut self.spare, self.next_spare.take()) {
+                    self.dispose(Garbage::Chain(old.chain));
+                }
+                self.shared.playing_spare.store(self.cur.epoch & SPARE != 0, Ordering::Release);
+                self.fed = None;
             }
         }
         let step = (out1 - out0) / n.max(1) as f32;
@@ -427,6 +497,59 @@ impl Engine {
             self.hist_r[self.hist_pos] = *r;
             self.hist_pos = (self.hist_pos + 1) % p;
         }
+    }
+
+    /// Whether the spare has been fed exactly the run-up a jump from the loop end to `k` would
+    /// prime the decks with: the last `prime` samples before the loop end, played at the
+    /// `prime` samples before the loop start. Any split of the stream gives the same output,
+    /// so the spare is then in the state `prime` would leave the decks in, bit for bit.
+    fn spare_ready_for(&self, k: i64) -> bool {
+        self.loop_end != i64::MIN
+            && k == self.loop_start
+            && self.expected == Some(self.loop_end)
+            && self.fed == Some(self.loop_start)
+            && self.next.is_none()
+            && self.spare.as_ref().is_some_and(|s| s.version == self.cur.version)
+    }
+
+    /// Feed the spare the part of this block (programme position `k`) that lies in the last
+    /// `prime` samples before the loop end, at the place before the loop start it would be
+    /// primed with. Feeding starts at the start of that stretch and must run on without a gap.
+    /// It stops while new decks fade in (the spare is of the old ones), for loops shorter than
+    /// the prime, and where the Hi-Fi fields it reads are not ready (the jump then primes as
+    /// before).
+    fn feed_spare(&mut self, left: &[f32], right: &[f32], k: i64, rec0: f32, rec1: f32) {
+        let p = self.hist_l.len() as i64;
+        let (l0, l1) = (self.loop_start, self.loop_end);
+        if l1 == i64::MIN || l1 - l0 < p || self.next.is_some() {
+            self.fed = None;
+            return;
+        }
+        let n = left.len() as i64;
+        let (a, b) = (k.max(l1 - p), (k + n).min(l1));
+        if a >= b {
+            return;
+        }
+        let Some(spare) = self.spare.as_mut().filter(|s| s.version == self.cur.version) else {
+            self.fed = None;
+            return;
+        };
+        let at = a - l1 + l0;
+        if a == l1 - p {
+            spare.chain.restart();
+            self.fed = Some(at);
+        }
+        if self.fed != Some(at) || (!self.shared.offline() && !spare.chain.ready(at, (b - a) as usize)) {
+            self.fed = None;
+            return;
+        }
+        let (i0, i1) = ((a - k) as usize, (b - k) as usize);
+        // the record level over this part of the block's ramp
+        let step = (rec1 - rec0) / n.max(1) as f32;
+        let (g0, g1) = (rec0 + step * i0 as f32, rec0 + step * i1 as f32);
+        let m = i1 - i0;
+        spare.chain.process(&left[i0..i1], &right[i0..i1], &mut self.junk_l[..m], &mut self.junk_r[..m], at, g0, if rec0 == rec1 { g0 } else { g1 });
+        self.fed = Some(at + m as i64);
     }
 
     /// Run the remembered input through `chain` as the programme just before `k`. With `enforce`,
@@ -470,19 +593,23 @@ impl Engine {
     fn receive(&mut self) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
-                ToAudio::Chain { epoch, version, chain } => {
+                ToAudio::Chain { epoch, version, chain, spare } => {
                     if self.shared.offline() || chain.layout() != self.layout || chain.max_frames() != self.chain_frames {
                         self.dispose(Garbage::Chain(chain));
+                        if let Some(s) = spare {
+                            self.dispose(Garbage::Chain(s));
+                        }
                         continue;
                     }
-                    self.adopt(Live { chain, epoch, version, run: 0 });
+                    let spare = spare.map(|chain| Live { chain, epoch: epoch | SPARE, version, run: 0 });
+                    self.adopt(Live { chain, epoch, version, run: 0 }, spare);
                 }
                 ToAudio::Field { epoch, gen, field } => {
-                    let target = if self.cur.epoch == epoch {
-                        Some(&self.cur.chain)
-                    } else {
-                        self.next.as_ref().filter(|n| n.epoch == epoch).map(|n| &n.chain)
-                    };
+                    let target = [Some(&self.cur), self.next.as_ref(), self.spare.as_ref(), self.next_spare.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .find(|l| l.epoch == epoch)
+                        .map(|l| &l.chain);
                     let spent = match target {
                         Some(c) => c.offer(gen, field),
                         None => Some(field),
@@ -504,13 +631,13 @@ impl Engine {
         let tx = &self.tx;
         let mut spent = |f: AnyField| dispose_via(tx, Garbage::Field(f));
         self.cur.chain.release_fields(&window, &mut spent);
-        if let Some(n) = self.next.as_ref() {
-            n.chain.release_fields(&window, &mut spent);
+        for l in [self.next.as_ref(), self.spare.as_ref(), self.next_spare.as_ref()].into_iter().flatten() {
+            l.chain.release_fields(&window, &mut spent);
         }
     }
 
     /// Bring in new decks: primed with the recent input at the tape's position, then crossfaded.
-    fn adopt(&mut self, mut live: Live) {
+    fn adopt(&mut self, mut live: Live, spare: Option<Live>) {
         if let Some(k) = self.expected {
             let rec = self.rec_gain;
             let hist = (&self.hist_l[..], &self.hist_r[..]);
@@ -522,6 +649,10 @@ impl Engine {
         if let Some(old) = self.next.replace(live) {
             self.dispose(Garbage::Chain(old.chain));
         }
+        if let Some(old) = std::mem::replace(&mut self.next_spare, spare) {
+            self.dispose(Garbage::Chain(old.chain));
+        }
+        self.fed = None;
     }
 
     /// Offline: build new decks here, at the block where the setting changed.
@@ -536,7 +667,11 @@ impl Engine {
             chain.set_field_cache_capacity(FIELD_CACHE);
             let epoch = self.next_epoch;
             self.next_epoch += 1;
-            self.adopt(Live { chain: Box::new(chain), epoch, version: v, run: 0 });
+            let spare = Chain::new(&s, self.rate, self.chain_frames).ok().map(|mut c| {
+                c.set_field_cache_capacity(FIELD_CACHE);
+                Live { chain: Box::new(c), epoch: epoch | SPARE, version: v, run: 0 }
+            });
+            self.adopt(Live { chain: Box::new(chain), epoch, version: v, run: 0 }, spare);
         }
     }
 
@@ -617,7 +752,8 @@ struct Worker {
     layout: [usize; 4],
     prime: usize,
     next_epoch: u64,
-    tracked: Option<Tracked>,
+    /// The chain whose fields the worker keeps ready, and its spare.
+    tracked: [Option<Tracked>; 2],
     seen_version: u64,
     seen_at: Instant,
     built_version: u64,
@@ -632,7 +768,7 @@ impl Worker {
                 busy = true;
                 match m {
                     ToWorker::Track { epoch, sources, offsets, sent } => {
-                        self.tracked = Some(Tracked { epoch, sources, offsets, sent });
+                        self.tracked[(epoch & SPARE != 0) as usize] = Some(Tracked { epoch, sources, offsets, sent });
                     }
                     ToWorker::Dispose(g) => drop(g),
                 }
@@ -673,39 +809,65 @@ impl Worker {
             }
         };
         chain.set_field_cache_capacity(FIELD_CACHE);
+        let mut spare = Chain::new(&s, self.rate, self.chain_frames).ok();
+        if let Some(c) = spare.as_mut() {
+            c.set_field_cache_capacity(FIELD_CACHE);
+        }
         let sources = chain.field_sources();
         let offsets: Vec<i64> = (0..chain.stages()).map(|g| chain.offset(g)).collect();
         let mut sent = vec![BTreeSet::new(); sources.len()];
-        for place in [&self.shared.position, &self.shared.cue] {
+        let mut spare_sent = vec![BTreeSet::new(); sources.len()];
+        for place in [&self.shared.position, &self.shared.cue, &self.shared.loop_start] {
             let at = place.load(Ordering::Acquire);
             if at != i64::MIN {
                 warm(&chain, &sources, &offsets, at, self.prime, LOOKAHEAD_S * self.rate, &mut sent);
+                if let Some(c) = spare.as_ref() {
+                    warm(c, &sources, &offsets, at, self.prime, LOOKAHEAD_S * self.rate, &mut spare_sent);
+                }
             }
         }
         let epoch = self.next_epoch;
         self.next_epoch += 1;
-        if self.tx.try_send(ToAudio::Chain { epoch, version: v, chain: Box::new(chain) }).is_ok() {
+        let has_spare = spare.is_some();
+        if self.tx.try_send(ToAudio::Chain { epoch, version: v, chain: Box::new(chain), spare: spare.map(Box::new) }).is_ok() {
             self.built_version = v;
-            self.tracked = Some(Tracked { epoch, sources, offsets, sent });
+            self.tracked[1] = has_spare.then(|| Tracked { epoch: epoch | SPARE, sources: sources.clone(), offsets: offsets.clone(), sent: spare_sent });
+            self.tracked[0] = Some(Tracked { epoch, sources, offsets, sent });
         }
         true
     }
 
     /// Compute the next few fields the tracked chain will need, nearest the playhead first.
+    /// The chain playing comes first, around the playhead, the loop start and the parked place;
+    /// the other of the pair (the spare, or the chain a wrap swapped out) then only around the
+    /// loop start, where it is fed and takes over.
     fn prefetch(&mut self) -> bool {
-        let Some(t) = self.tracked.as_mut() else { return false };
-        let places = [
-            self.shared.position.load(Ordering::Acquire),
-            self.shared.loop_start.load(Ordering::Acquire),
-            self.shared.cue.load(Ordering::Acquire),
-        ];
-        let ahead = (LOOKAHEAD_S * self.rate) as usize;
+        let playing = self.shared.playing_spare.load(Ordering::Acquire) as usize;
+        let shared = &self.shared;
+        let all = [shared.position.load(Ordering::Acquire), shared.loop_start.load(Ordering::Acquire), shared.cue.load(Ordering::Acquire)];
+        if let Some(t) = self.tracked[playing].as_mut() {
+            if Self::prefetch_one(&self.tx, self.prime, self.rate, t, all) {
+                return true;
+            }
+        }
+        if all[1] == i64::MIN {
+            return false;
+        }
+        match self.tracked[1 - playing].as_mut() {
+            Some(t) => Self::prefetch_one(&self.tx, self.prime, self.rate, t, [i64::MIN, all[1], i64::MIN]),
+            None => false,
+        }
+    }
+
+    /// The same for one tracked chain around `places`; true when it did anything.
+    fn prefetch_one(tx: &SyncSender<ToAudio>, prime: usize, rate: f64, t: &mut Tracked, places: [i64; 3]) -> bool {
+        let ahead = (LOOKAHEAD_S * rate) as usize;
         let mut computed = 0;
         for (g, src) in t.sources.iter().enumerate() {
             let Some(src) = src else { continue };
-            let ws = windows(src, t.offsets[g], places, self.prime, ahead, 0);
+            let ws = windows(src, t.offsets[g], places, prime, ahead, 0);
             // forget fields the decks have given up (outside the kept margin), so they are computed again on return
-            let kept = windows(src, t.offsets[g], places, self.prime, ahead, FORGET_MARGIN);
+            let kept = windows(src, t.offsets[g], places, prime, ahead, FORGET_MARGIN);
             t.sent[g].retain(|n| kept.iter().flatten().any(|r| r.contains(n)));
             for w in ws.iter().flatten() {
                 for n in w.clone() {
@@ -716,7 +878,7 @@ impl Worker {
                         continue;
                     }
                     let field = src.compute(n);
-                    match self.tx.try_send(ToAudio::Field { epoch: t.epoch, gen: g, field }) {
+                    match tx.try_send(ToAudio::Field { epoch: t.epoch, gen: g, field }) {
                         Ok(()) => {
                             t.sent[g].insert(n);
                             computed += 1;

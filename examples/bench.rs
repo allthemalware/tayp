@@ -64,6 +64,9 @@ struct Stats {
     worst: f64,
     worst_wrap: f64,
     worst_change: f64,
+    /// Loop wraps taken by the spare chain, and wraps primed in the block of the jump.
+    spare: u64,
+    primed: u64,
 }
 
 fn run(p: &Path, block: usize, seconds: f64) -> Stats {
@@ -78,7 +81,8 @@ fn run(p: &Path, block: usize, seconds: f64) -> Stats {
     let dur = block as f64 / RATE;
     let blocks = (seconds / dur) as usize;
     let loop_start = (LOOP_START_S * RATE) as i64;
-    let loop_len = (LOOP_S * RATE) as i64;
+    // a whole number of blocks, so the jump falls at the loop end (hosts split a block there)
+    let loop_len = (LOOP_S * RATE) as i64 / block as i64 * block as i64;
     let mut k = loop_start;
     let (mut sum, mut worst, mut worst_wrap, mut worst_change) = (0.0, 0.0f64, 0.0f64, 0.0f64);
     let t_start = Instant::now();
@@ -96,7 +100,7 @@ fn run(p: &Path, block: usize, seconds: f64) -> Stats {
         for i in 0..block {
             (l[i], r[i]) = input(k + i as i64);
         }
-        let t = Transport { playing: true, seconds: Some(k as f64 / RATE), loop_start: Some(LOOP_START_S) };
+        let t = Transport { playing: true, seconds: Some(k as f64 / RATE), loop_start: Some(LOOP_START_S), loop_end: Some((loop_start + loop_len) as f64 / RATE) };
         let t0 = cpu_time();
         engine.process(&l, &r, &mut ol, &mut or, t);
         let share = (cpu_time() - t0) / dur;
@@ -124,8 +128,8 @@ fn run(p: &Path, block: usize, seconds: f64) -> Stats {
             std::thread::sleep(due - now);
         }
     }
-    let _ = &engine;
-    Stats { mean: sum / (blocks - 9) as f64, worst, worst_wrap, worst_change }
+    let (spare, primed) = shared.wraps();
+    Stats { mean: sum / (blocks - 9) as f64, worst, worst_wrap, worst_change, spare, primed }
 }
 
 fn main() {
@@ -133,18 +137,20 @@ fn main() {
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let seconds: f64 = arg("--seconds").and_then(|v| v.parse().ok()).unwrap_or(8.0);
     let filter = arg("--filter");
-    println!("{:<34} {:>6}  {:>8} {:>8} {:>8} {:>8}", "path", "block", "mean", "worst", "wrap", "change");
+    println!("{:<34} {:>6}  {:>8} {:>8} {:>8} {:>8}  {}", "path", "block", "mean", "worst", "wrap", "change", "wraps spare/primed");
     for p in PATHS.iter().filter(|p| filter.as_ref().is_none_or(|f| p.name.contains(f.as_str()))) {
         for block in [64, 256] {
             let st = run(p, block, seconds);
             println!(
-                "{:<34} {:>6}  {:>7.0}% {:>7.0}% {:>7.0}% {:>7.0}%",
+                "{:<34} {:>6}  {:>7.0}% {:>7.0}% {:>7.0}% {:>7.0}%  {}/{}",
                 p.name,
                 block,
                 100.0 * st.mean,
                 100.0 * st.worst,
                 100.0 * st.worst_wrap,
-                100.0 * st.worst_change
+                100.0 * st.worst_change,
+                st.spare,
+                st.primed
             );
         }
     }

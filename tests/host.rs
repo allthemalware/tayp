@@ -502,3 +502,49 @@ fn every_machine_plays_at_any_sample_rate() {
         }
     }
 }
+
+/// At the end of the host's loop a spare chain is fed the last stretch before the loop end at
+/// the place before the loop start, so the jump back needs no priming in its block. The output
+/// is the same, bit for bit, as priming at the jump (with the record level left alone), and the
+/// worker keeps both chains' Hi-Fi fields without the playing one dropping out.
+#[test]
+fn a_loop_wrap_from_the_spare_chain_is_the_same_as_priming_at_the_jump() {
+    use std::sync::Arc;
+    use tayp::engine::{Engine, Shared, Transport};
+    for (name, gens, block) in [("Cassette: Mixtape, 1991", 3.0, 256usize), ("Answering Machine: Digital Exchange", 1.0, 100), ("Hi-Fi Worn", 2.0, 128)] {
+        let play = |with_end: bool| -> (Vec<f32>, (u64, u64)) {
+            let mut s = Settings::default();
+            PRESETS.iter().find(|p| p.name == name).unwrap().apply(&mut s);
+            s.set(GENERATIONS, gens);
+            let shared = Arc::new(Shared::new(&s));
+            let mut e = Engine::new(shared.clone(), RATE, block).unwrap();
+            let (l0, len) = (240_000i64, (0.6 * RATE) as i64 / block as i64 * block as i64);
+            let (l, r) = programme(l0, len as usize, RATE);
+            let (mut ol, mut or) = (vec![0.0; block], vec![0.0; block]);
+            let mut out = Vec::new();
+            for _pass in 0..3 {
+                for b in 0..(len / block as i64) {
+                    let k = l0 + b * block as i64;
+                    let t = Transport { playing: true, seconds: Some(k as f64 / RATE), loop_start: Some(l0 as f64 / RATE), loop_end: with_end.then(|| (l0 + len) as f64 / RATE) };
+                    let i = (b as usize) * block;
+                    e.process(&l[i..i + block], &r[i..i + block], &mut ol, &mut or, t);
+                    out.extend_from_slice(&ol);
+                    out.extend_from_slice(&or);
+                    // at the real pace, so the worker keeps the Hi-Fi fields of both chains ready
+                    std::thread::sleep(std::time::Duration::from_secs_f64(block as f64 / RATE));
+                }
+            }
+            (out, shared.wraps())
+        };
+        let (primed, w0) = play(false);
+        let (spare, w1) = play(true);
+        assert_eq!(w0, (0, 2), "{name}: without a loop end both wraps prime");
+        assert_eq!(w1, (2, 0), "{name}: with the loop end both wraps are the spare's");
+        // the first pass waits for the worker's Hi-Fi fields for as long as it takes (a
+        // dropout); from the first wrap on, both runs start from the same primed decks
+        let from = primed.len() / 3;
+        let blocks = |v: &[f32]| v[from..].chunks(2 * block).all(|c| c.iter().any(|x| *x != 0.0));
+        assert!(blocks(&primed) && blocks(&spare), "{name}: a block after the first wrap dropped out");
+        assert!(primed[from..] == spare[from..], "{name}: the spare's wrap differs from priming at the jump");
+    }
+}

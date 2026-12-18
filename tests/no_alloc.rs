@@ -72,6 +72,8 @@ fn run(name: &str, gens: f64, rate: f64, block: usize) {
     inst.activate(rate, block);
     let loop_start = 5 * rate as i64;
     let loop_len = 2 * rate as usize / block * block;
+    // the host reports the loop's end, so the end of each pass feeds a spare chain
+    LOOP_END.store(loop_start + loop_len as i64, Ordering::Relaxed);
     let (l, r) = programme(loop_start, loop_len, rate);
     let blocks = loop_len / block;
     // the counter does count on this thread
@@ -96,6 +98,7 @@ fn run(name: &str, gens: f64, rate: f64, block: usize) {
     assert!(counted > 1000);
     assert_eq!((a, f), (0, 0), "{name}: {a} allocations and {f} frees on the audio thread over {counted} blocks");
     inst.deactivate();
+    LOOP_END.store(i64::MIN, Ordering::Relaxed);
 }
 
 /// The tape is moved to a place the worker was not watching, so the Hi-Fi fields there do not

@@ -364,6 +364,7 @@ unsafe fn transport(t: *const clap_event_transport) -> Transport {
         playing: t.flags & CLAP_TRANSPORT_IS_PLAYING != 0,
         seconds: (t.flags & CLAP_TRANSPORT_HAS_SECONDS_TIMELINE != 0).then(|| secs(t.song_pos_seconds)),
         loop_start: (t.flags & CLAP_TRANSPORT_IS_LOOP_ACTIVE != 0 && t.flags & CLAP_TRANSPORT_HAS_SECONDS_TIMELINE != 0).then(|| secs(t.loop_start_seconds)),
+        loop_end: (t.flags & CLAP_TRANSPORT_IS_LOOP_ACTIVE != 0 && t.flags & CLAP_TRANSPORT_HAS_SECONDS_TIMELINE != 0 && t.loop_end_seconds > t.loop_start_seconds).then(|| secs(t.loop_end_seconds)),
     }
 }
 

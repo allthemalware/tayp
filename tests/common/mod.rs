@@ -201,7 +201,11 @@ impl Drop for Instance {
     }
 }
 
+/// The loop end the test host reports with a loop start (`i64::MIN`: none, as some hosts).
+pub static LOOP_END: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+
 pub fn transport(k: i64, loop_start: Option<i64>, rate: f64) -> clap_event_transport {
+    let loop_end = LOOP_END.load(Ordering::Relaxed);
     let secs = |k: i64| (k as f64 / rate * CLAP_SECTIME_FACTOR as f64).round() as i64;
     let mut flags = CLAP_TRANSPORT_IS_PLAYING | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE;
     if loop_start.is_some() {
@@ -217,7 +221,7 @@ pub fn transport(k: i64, loop_start: Option<i64>, rate: f64) -> clap_event_trans
         loop_start_beats: 0,
         loop_end_beats: 0,
         loop_start_seconds: loop_start.map_or(0, secs),
-        loop_end_seconds: 0,
+        loop_end_seconds: if loop_start.is_some() && loop_end != i64::MIN { secs(loop_end) } else { 0 },
         bar_start: 0,
         bar_number: 0,
         tsig_num: 4,
