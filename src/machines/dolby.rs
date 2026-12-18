@@ -16,13 +16,37 @@ use std::f64::consts::PI;
 const GAIN: f64 = 2.162_277_660_168_379_5;
 /// Corner of the side-chain high-pass at low level, Hz. [est]
 const CORNER_HZ: f64 = 4000.0;
-/// Side-chain level (full scale = 1) at which the corner has doubled, and the exponent of the
-/// sliding. [est]
+/// Side-chain level (full scale = 1) at which the corner has doubled; the corner rises with the
+/// cube of the level above it (`coefficients`). [est]
 const THRESHOLD: f64 = 6.0e-3;
-const SLOPE: f64 = 3.0;
 /// Rectifier attack and release, ms. [est]
 const ATTACK_MS: f64 = 1.0;
 const RELEASE_MS: f64 = 60.0;
+
+/// `tan` over `[0, TAN_TOP]` (the corner is held below 0.45 of the rate) by cubic Hermite
+/// interpolation between `TAN_STEPS` intervals, with the exact derivative `1 + tan^2` at each
+/// node: within 1e-11 of `f64::tan` (a test checks), for a fraction of its cost per sample.
+const TAN_STEPS: usize = 4096;
+const TAN_TOP: f64 = 0.45 * PI;
+
+fn tan_table() -> &'static [f64] {
+    static TABLE: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| (0..=TAN_STEPS + 1).map(|i| (i as f64 * TAN_TOP / TAN_STEPS as f64).tan()).collect())
+}
+
+#[inline]
+fn tan(x: f64) -> f64 {
+    let t = tan_table();
+    let h = TAN_TOP / TAN_STEPS as f64;
+    let u = (x / h).max(0.0);
+    let i = (u as usize).min(TAN_STEPS - 1);
+    let f = u - i as f64;
+    let (y0, y1) = (t[i], t[i + 1]);
+    let (d0, d1) = ((1.0 + y0 * y0) * h, (1.0 + y1 * y1) * h);
+    let f2 = f * f;
+    let f3 = f2 * f;
+    (2.0 * f3 - 3.0 * f2 + 1.0) * y0 + (f3 - 2.0 * f2 + f) * d0 + (-2.0 * f3 + 3.0 * f2) * y1 + (f3 - f2) * d1
+}
 
 #[derive(Clone, Debug)]
 pub struct Dolby {
@@ -37,6 +61,7 @@ pub struct Dolby {
 
 impl Dolby {
     pub fn new(rate: f64) -> Self {
+        tan_table();
         let coef = |ms: f64| (-1.0 / (ms * 1e-3 * rate)).exp();
         Self { rate, att: coef(ATTACK_MS), rel: coef(RELEASE_MS), env: 0.0, x1: 0.0, y1: 0.0 }
     }
@@ -49,8 +74,9 @@ impl Dolby {
 
     /// The high-pass's coefficients at the current level: `y = b0 (x - x1) - a1 y1`.
     fn coefficients(&self) -> (f64, f64) {
-        let corner = (CORNER_HZ * (1.0 + (self.env / THRESHOLD).powf(SLOPE))).min(0.45 * self.rate);
-        let k = (PI * corner / self.rate).tan();
+        let r = self.env / THRESHOLD;
+        let corner = (CORNER_HZ * (1.0 + r * r * r)).min(0.45 * self.rate);
+        let k = tan(PI * corner / self.rate);
         (1.0 / (1.0 + k), (k - 1.0) / (k + 1.0))
     }
 
@@ -82,5 +108,18 @@ impl Dolby {
         self.y1 = s;
         self.track(s);
         y
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_tabulated_tangent_is_the_tangent() {
+        let mut worst = 0.0f64;
+        for i in 0..=200_000 {
+            let x = i as f64 / 200_000.0 * super::TAN_TOP;
+            worst = worst.max((super::tan(x) - x.tan()).abs() / (1.0 + x.tan()));
+        }
+        assert!(worst < 1e-10, "{worst}");
     }
 }

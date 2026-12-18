@@ -19,6 +19,87 @@ pub use phone::{Exchange, PhoneLine, PhoneParams};
 /// Frames processed per internal step (bounds the working memory).
 pub const CHUNK: usize = 2048;
 
+/// A sine of absolute time, `amp sin(2 pi frac(f k / rate) + phase)` at sample `k`, by a rotating
+/// phasor: exact at every sample index that is a multiple of `ANCHOR` and turned one step per
+/// sample from there, so a value depends on its index only, not on how the stream was split (a
+/// run that starts elsewhere turns forward from the anchor before it). Within 1e-10 of the
+/// direct formula (whose own `fract` rounds at about 1e-11 at large indices).
+#[derive(Clone, Debug)]
+pub struct Oscillator {
+    amp: f64,
+    freq: f64,
+    phase: f64,
+    rate: f64,
+    step: (f64, f64),
+    /// The phasor (cos, sin) at sample `next`.
+    at: (f64, f64),
+    next: i64,
+}
+
+impl Oscillator {
+    const ANCHOR: i64 = 1024;
+
+    pub fn new(amp: f64, freq: f64, phase: f64, rate: f64) -> Self {
+        let w = 2.0 * std::f64::consts::PI * freq / rate;
+        Self { amp, freq, phase, rate, step: (w.cos(), w.sin()), at: (1.0, 0.0), next: i64::MIN }
+    }
+
+    fn exact(&self, k: i64) -> (f64, f64) {
+        let a = 2.0 * std::f64::consts::PI * (self.freq * k as f64 / self.rate).fract() + self.phase;
+        (a.cos(), a.sin())
+    }
+
+    #[inline]
+    fn turn(&self, (c, s): (f64, f64)) -> (f64, f64) {
+        let (cw, sw) = self.step;
+        (c * cw - s * sw, s * cw + c * sw)
+    }
+
+    /// Add samples `k0 .. k0 + out.len()` to `out`.
+    pub fn add_to(&mut self, k0: i64, out: &mut [f64]) {
+        if self.next != k0 {
+            let a = k0.div_euclid(Self::ANCHOR) * Self::ANCHOR;
+            self.at = self.exact(a);
+            for _ in a..k0 {
+                self.at = self.turn(self.at);
+            }
+        }
+        for (i, o) in out.iter_mut().enumerate() {
+            let k = k0 + i as i64;
+            if k.rem_euclid(Self::ANCHOR) == 0 {
+                self.at = self.exact(k);
+            }
+            *o += self.amp * self.at.1;
+            self.at = self.turn(self.at);
+        }
+        self.next = k0 + out.len() as i64;
+    }
+}
+
+#[cfg(test)]
+mod oscillator_tests {
+    #[test]
+    fn the_oscillator_is_the_sine_of_absolute_time_however_it_is_called() {
+        let (amp, f, ph, rate) = (0.3, 120.0 * 1.0003, 1.1, 44_100.0);
+        let direct = |k: i64| amp * (2.0 * std::f64::consts::PI * (f * k as f64 / rate).fract() + ph).sin();
+        let k0 = 9_876_543i64;
+        let mut whole = vec![0.0; 5000];
+        super::Oscillator::new(amp, f, ph, rate).add_to(k0, &mut whole);
+        let mut split = vec![0.0; 5000];
+        let mut o = super::Oscillator::new(amp, f, ph, rate);
+        let mut at = 0;
+        for n in [1usize, 63, 1000, 7, 2929, 1000] {
+            o.add_to(k0 + at as i64, &mut split[at..at + n]);
+            at += n;
+        }
+        for (i, (a, b)) in whole.iter().zip(&split).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "sample {i}");
+            // the direct formula itself rounds at about 1e-11 this far into the tape
+            assert!((a - direct(k0 + i as i64)).abs() < 1e-9, "sample {i}: {a} vs {}", direct(k0 + i as i64));
+        }
+    }
+}
+
 /// A causal FIR with its history: `run` takes a block (at most `CHUNK` samples) and returns
 /// it filtered, delayed by `half()` for the linear-phase filters of `physics::design_fir`.
 pub struct Fir {

@@ -9,7 +9,7 @@
 //! time, so the result is a pure function of the absolute sample index.
 
 use super::physics::{design_fir, sinc, C64};
-use super::Fir;
+use super::{Fir, Oscillator};
 use vhsphys_core::rng::Rng;
 use vhsphys_core::tape_audio::NoiseGen;
 use serde::{Deserialize, Serialize};
@@ -285,13 +285,13 @@ impl Codec {
 
 /// The line, from the caller's handset to the answering machine's input. Mono.
 pub struct PhoneLine {
-    rate: f64,
     first: Fir,
     second: Option<Fir>,
     codec: Option<Codec>,
     noise: NoiseGen,
     noise_rms: f64,
-    hum: (f64, f64, f64),
+    hum: Oscillator,
+    hum_buf: Vec<f64>,
     latency: usize,
     scratch: Vec<f32>,
     hiss: Vec<f32>,
@@ -321,13 +321,13 @@ impl PhoneLine {
         let phase = 2.0 * PI * Rng::new(p.seed, STREAM_LINE, 1).uniform();
         let hum_amp = DBM0_RMS * 10f64.powf(HUM_DBM0 / 20.0) * std::f64::consts::SQRT_2;
         Self {
-            rate,
             first,
             second,
             codec,
             noise: NoiseGen::new(p.seed, STREAM_LINE),
             noise_rms: DBM0_RMS * 10f64.powf(NOISE_DBM0 / 20.0),
-            hum: (hum_amp, p.mains_hz, phase),
+            hum: Oscillator::new(hum_amp, p.mains_hz, phase, rate),
+            hum_buf: vec![0.0; super::CHUNK],
             latency,
             scratch: vec![0.0; super::CHUNK],
             hiss: vec![0.0; super::CHUNK],
@@ -384,11 +384,11 @@ impl PhoneLine {
         }
         let hiss = &mut self.hiss[..n];
         self.noise.fill(k0, hiss);
-        let (amp, f, ph) = self.hum;
+        let hum = &mut self.hum_buf[..n];
+        hum.fill(0.0);
+        self.hum.add_to(k0, hum);
         for (i, v) in out.iter_mut().enumerate() {
-            let k = k0 + i as i64;
-            let hum = amp * (2.0 * PI * (f * k as f64 / self.rate).fract() + ph).sin();
-            *v = (*v as f64 + hiss[i] as f64 * self.noise_rms + hum).clamp(-1.0, 1.0) as f32;
+            *v = (*v as f64 + hiss[i] as f64 * self.noise_rms + hum[i]).clamp(-1.0, 1.0) as f32;
         }
     }
 }

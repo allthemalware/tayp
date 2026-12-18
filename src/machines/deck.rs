@@ -15,7 +15,7 @@ use super::dolby::Dolby;
 use super::format::{Format, FormatSpec, Formulation};
 use super::physics::{bias_for, design_fir, noise_depth, record_layers, tape_response, wavenumber, Layer, C64};
 use super::transport::Transport;
-use super::{Fir, CHUNK};
+use super::{Fir, Oscillator, CHUNK};
 use vhsphys_core::dsp::Biquad;
 use vhsphys_core::rng::Rng;
 use vhsphys_core::tape_audio::{alpha_of, read_delayed, spacing_taps, Alc, NoiseGen};
@@ -217,6 +217,7 @@ struct Scratch {
     alpha: Vec<f32>,
     cover32: Vec<f32>,
     mag: Vec<f32>,
+    hum: Vec<f64>,
 }
 
 /// One deck and tape.
@@ -236,7 +237,7 @@ pub struct TapeDeck {
     base_delay: usize,
     loss: DropoutLoss,
     defect_density: f64,
-    hum: Vec<(f64, f64, f64)>,
+    hum: Vec<Oscillator>,
     chan: Vec<Chan>,
     scratch: Scratch,
     next: Option<i64>,
@@ -380,7 +381,7 @@ impl TapeDeck {
             [(1.0, 0.4), (2.0, 1.0), (4.0, 0.5 * peaky), (6.0, 0.25 * peaky)]
                 .iter()
                 .filter(|(h, rel)| h * p.mains_hz < rate / 2.0 && *rel > 0.0)
-                .map(|(h, rel)| (h * p.mains_hz, amp * rel, h * phase))
+                .map(|(h, rel)| Oscillator::new(amp * rel, h * p.mains_hz, h * phase, rate))
                 .collect()
         } else {
             vec![]
@@ -429,6 +430,7 @@ impl TapeDeck {
             alpha: v32(CHUNK),
             cover32: v32(CHUNK),
             mag: v32(CHUNK),
+            hum: Vec::with_capacity(CHUNK),
         };
         let mut d = Self {
             p: p.clone(),
@@ -620,6 +622,12 @@ impl TapeDeck {
         let len = out.len() / ch;
         let mut s = std::mem::replace(&mut self.scratch, Scratch::empty());
         self.transport(n0, len, &mut s.grid, &mut s.delays);
+        // the supply's hum, the same on every channel
+        s.hum.clear();
+        s.hum.resize(len, 0.0);
+        for o in self.hum.iter_mut() {
+            o.add_to(n0, &mut s.hum);
+        }
         let mut chans = std::mem::take(&mut self.chan);
         let half_drop = self.loss.half;
         let (drive, out_scale) = (self.drive, self.out_scale);
@@ -698,10 +706,7 @@ impl TapeDeck {
                 if self.p.dolby_playback {
                     y = st.dec.decode(y);
                 }
-                let k = n0 + i as i64;
-                for &(fr, amp, ph) in &self.hum {
-                    y += amp * (2.0 * PI * (fr * k as f64 / self.rate).fract() + ph).sin();
-                }
+                y += s.hum[i];
                 out[i * ch + c] = y.clamp(-1.0, 1.0) as f32;
             }
         }
@@ -782,6 +787,7 @@ impl Scratch {
             alpha: Vec::new(),
             cover32: Vec::new(),
             mag: Vec::new(),
+            hum: Vec::new(),
         }
     }
 }
