@@ -409,6 +409,33 @@ fn changing_the_machine_asks_the_host_for_a_restart() {
     assert!(ol.iter().all(|v| v.is_finite()));
 }
 
+/// Repeatable values in 0..1.
+struct Values(u64);
+
+impl Values {
+    fn next(&mut self) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+#[test]
+fn a_loaded_state_saves_to_the_same_bytes() {
+    let mut values = Values(0x1234_5678_9abc_def1);
+    for _ in 0..50 {
+        let mut s = Settings::default();
+        for (i, spec) in SPECS.iter().enumerate() {
+            s.set(i, spec.min + values.next() * (spec.max - spec.min));
+        }
+        let bytes = tayp::state_to_bytes(&s);
+        let back = tayp::state_from_bytes(&bytes).unwrap();
+        assert_eq!(back, s, "a value changed on its way through the saved state");
+        assert_eq!(tayp::state_to_bytes(&back), bytes);
+    }
+}
+
 #[test]
 fn every_combination_of_choices_can_be_played() {
     use tayp::chain::Chain;
