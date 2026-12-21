@@ -13,7 +13,7 @@
 use crate::chain::{AnyField, Chain, FieldSource, Windows};
 use crate::params::{self, Settings, COUNT, OUTPUT_LEVEL, RECORD_LEVEL, TIMELINE};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -78,9 +78,9 @@ pub struct Shared {
     /// in the block of the jump (for the tests and the bench).
     spare_wraps: AtomicU64,
     primed_wraps: AtomicU64,
-    /// Whether the chain playing is a spare that took over at a wrap (its epoch has `SPARE`):
-    /// the worker fills the playing chain's fields first, and the other's only at the loop start.
-    playing_spare: AtomicBool,
+    /// The epoch of the chain playing (with `SPARE` when a spare took over at a wrap): the worker
+    /// fills that chain's fields first, and the other's of the pair only at the loop start.
+    playing: AtomicU64,
 }
 
 impl Shared {
@@ -98,7 +98,7 @@ impl Shared {
             rate: AtomicU64::new(0),
             spare_wraps: AtomicU64::new(0),
             primed_wraps: AtomicU64::new(0),
-            playing_spare: AtomicBool::new(false),
+            playing: AtomicU64::new(0),
         }
     }
 
@@ -186,6 +186,8 @@ impl InputRing {
     fn push(&self, l: &[f32], r: &[f32], k: i64, rec0: f32, rec1: f32) {
         let mask = self.l.len() - 1;
         let mut w = self.written.load(Ordering::Relaxed);
+        // a reader that sees any of this block also sees the count it starts from (`latest`)
+        fence(Ordering::Release);
         // the gain as `Chain::process` ramps it
         let step = (rec1 - rec0) / l.len().max(1) as f32;
         for (i, (a, b)) in l.iter().zip(r).enumerate() {
@@ -219,9 +221,11 @@ impl InputRing {
             l.push(f32::from_bits(self.l[j].load(Ordering::Relaxed)));
             r.push(f32::from_bits(self.r[j].load(Ordering::Relaxed)));
         }
-        // nothing read may have been overwritten while it was read
-        let after = self.written.load(Ordering::Acquire);
-        (after - first <= self.l.len() as u64).then_some(p0)
+        // nothing read may have been overwritten while it was read, by what has been written since
+        // or by a block being written now (a quarter of the ring is more than one block)
+        fence(Ordering::Acquire);
+        let after = self.written.load(Ordering::Relaxed);
+        (after - first <= (self.l.len() - self.l.len() / 4) as u64).then_some(p0)
     }
 }
 
@@ -243,8 +247,9 @@ enum ToAudio {
 }
 
 enum ToWorker {
-    /// Keep the fields of this chain ready (it already has those in `sent`).
-    Track { epoch: u64, sources: Vec<Option<FieldSource>>, offsets: Vec<i64>, sent: Vec<BTreeSet<i64>> },
+    /// The audio thread has built decks itself (offline), from the settings' `version`: keep their
+    /// fields ready.
+    Track { version: u64, tracked: Tracked },
     /// Something to drop off the audio thread.
     Dispose(Garbage),
 }
@@ -344,11 +349,11 @@ impl Engine {
             }
         }
 
+        // `shared` may have served an engine before, with epochs of its own
+        shared.playing.store(0, Ordering::Release);
         let ring = Arc::new(InputRing::new(4 * (prime + max_frames)));
         let (tx_w, rx_w) = sync_channel(TO_WORKER);
         let (tx_a, rx_a) = sync_channel(TO_AUDIO);
-        tx_w.send(ToWorker::Track { epoch: SPARE, sources: sources.clone(), offsets: offsets.clone(), sent: spare_sent }).map_err(|e| e.to_string())?;
-        tx_w.send(ToWorker::Track { epoch: 0, sources, offsets, sent }).map_err(|e| e.to_string())?;
         let worker = Worker {
             shared: shared.clone(),
             rx: rx_w,
@@ -358,7 +363,10 @@ impl Engine {
             layout,
             prime,
             next_epoch: 1,
-            tracked: [None, None],
+            tracked: [
+                Some(Tracked { epoch: 0, sources: sources.clone(), offsets: offsets.clone(), sent }),
+                Some(Tracked { epoch: SPARE, sources, offsets, sent: spare_sent }),
+            ],
             ring: ring.clone(),
             prime_l: Vec::with_capacity(prime),
             prime_r: Vec::with_capacity(prime),
@@ -474,7 +482,7 @@ impl Engine {
             if self.spare_ready_for(k) {
                 let spare = self.spare.as_mut().unwrap();
                 std::mem::swap(&mut self.cur, spare);
-                self.shared.playing_spare.store(self.cur.epoch & SPARE != 0, Ordering::Release);
+                self.shared.playing.store(self.cur.epoch, Ordering::Release);
                 self.stalled = false;
                 self.shared.spare_wraps.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -525,6 +533,13 @@ impl Engine {
         // bounce is exact.
         let enforce = !self.shared.offline();
         if enforce {
+            // The worker keeps the fields of the newest decks only: if the old ones miss theirs
+            // while new ones are fading in, they would wait for good. The block is a dropout
+            // already, so the new decks take over at once.
+            if self.next.is_some() && (self.stalled || !self.cur.chain.ready(k, n)) {
+                self.take_over();
+                self.stalled = true;
+            }
             let ready = self.cur.chain.ready(k, n);
             if ready && self.stalled && self.prime(k) {
                 self.stalled = false;
@@ -551,14 +566,7 @@ impl Engine {
             }
             next.run += n;
             if next.run >= self.xfade {
-                let old = std::mem::replace(&mut self.cur, self.next.take().unwrap());
-                self.dispose(Garbage::Chain(old.chain));
-                // the spare of the old decks goes with them
-                if let Some(old) = std::mem::replace(&mut self.spare, self.next_spare.take()) {
-                    self.dispose(Garbage::Chain(old.chain));
-                }
-                self.shared.playing_spare.store(self.cur.epoch & SPARE != 0, Ordering::Release);
-                self.fed = None;
+                self.take_over();
             }
         }
         let step = (out1 - out0) / n.max(1) as f32;
@@ -572,6 +580,18 @@ impl Engine {
         let peak = |a: &[f32], b: &[f32]| a.iter().chain(b).fold(0.0f32, |m, v| m.max(v.abs()));
         self.shared.note_peaks(peak(left, right), peak(out_l, out_r));
         self.remember(left, right);
+    }
+
+    /// The new decks take the place of the old ones, whose spare goes with them.
+    fn take_over(&mut self) {
+        let Some(next) = self.next.take() else { return };
+        let old = std::mem::replace(&mut self.cur, next);
+        self.dispose(Garbage::Chain(old.chain));
+        if let Some(old) = std::mem::replace(&mut self.spare, self.next_spare.take()) {
+            self.dispose(Garbage::Chain(old.chain));
+        }
+        self.shared.playing.store(self.cur.epoch, Ordering::Release);
+        self.fed = None;
     }
 
     /// Keep the input for priming.
@@ -679,7 +699,10 @@ impl Engine {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 ToAudio::Chain { epoch, version, chain, spare, primed_to } => {
-                    if self.shared.offline() || chain.layout() != self.layout || chain.max_frames() != self.chain_frames {
+                    // The worker may have been building these while an offline render built its own
+                    // from the same settings or later ones; those are the ones it then tracks.
+                    let latest = self.next.as_ref().map_or(self.cur.version, |n| n.version);
+                    if self.shared.offline() || version <= latest || chain.layout() != self.layout || chain.max_frames() != self.chain_frames {
                         self.dispose(Garbage::Chain(chain));
                         if let Some(s) = spare {
                             self.dispose(Garbage::Chain(s));
@@ -772,7 +795,8 @@ impl Engine {
         self.fed = None;
     }
 
-    /// Offline: build new decks here, at the block where the setting changed.
+    /// Offline: build new decks here, at the block where the setting changed. They get no spare (a
+    /// render does not loop; if one did, or playing went on with them, a wrap primes the decks).
     fn rebuild_here(&mut self) {
         let v = self.shared.version();
         let latest = self.next.as_ref().map_or(self.cur.version, |n| n.version);
@@ -784,11 +808,13 @@ impl Engine {
             chain.set_field_cache_capacity(FIELD_CACHE);
             let epoch = self.next_epoch;
             self.next_epoch += 1;
-            let spare = Chain::new(&s, self.rate, self.chain_frames).ok().map(|mut c| {
-                c.set_field_cache_capacity(FIELD_CACHE);
-                Live { chain: Box::new(c), epoch: epoch | SPARE, version: v, run: 0, primed_to: None }
-            });
-            self.adopt(Live { chain: Box::new(chain), epoch, version: v, run: 0, primed_to: None }, spare);
+            // the worker keeps these decks' fields from here on: the host may go back to playing
+            // without restarting the plugin
+            let sources = chain.field_sources();
+            let offsets = (0..chain.stages()).map(|g| chain.offset(g)).collect();
+            let sent = vec![BTreeSet::new(); sources.len()];
+            let _ = self.tx.send(ToWorker::Track { version: v, tracked: Tracked { epoch, sources, offsets, sent } });
+            self.adopt(Live { chain: Box::new(chain), epoch, version: v, run: 0, primed_to: None }, None);
         }
     }
 
@@ -890,9 +916,13 @@ impl Worker {
             while let Ok(m) = self.rx.try_recv() {
                 busy = true;
                 match m {
-                    ToWorker::Track { epoch, sources, offsets, sent } => {
-                        self.tracked[(epoch & SPARE != 0) as usize] = Some(Tracked { epoch, sources, offsets, sent });
+                    // (unless decks of a later version are under way, which the audio thread will
+                    // take; of the same version it keeps its own, see `receive`)
+                    ToWorker::Track { version, tracked } if version >= self.built_version => {
+                        self.tracked = [Some(tracked), None];
+                        self.built_version = version;
                     }
+                    ToWorker::Track { .. } => {}
                     ToWorker::Dispose(g) => drop(g),
                 }
             }
@@ -963,7 +993,6 @@ impl Worker {
         true
     }
 
-    /// Compute the next few fields the tracked chain will need, nearest the playhead first.
     /// Run the last `prime` frames of input through `chain`; the programme position it is then
     /// at, or `None` when the input was not one unbroken stretch (a jump within it).
     fn prime_here(&mut self, chain: &mut Chain) -> Option<i64> {
@@ -979,11 +1008,14 @@ impl Worker {
         Some(start + self.prime as i64)
     }
 
-    /// The chain playing comes first, around the playhead, the loop start and the parked place;
+    /// Compute the next few fields the tracked chains will need, nearest the playhead first. The
+    /// chain playing comes first, around the playhead, the loop start and the parked place;
     /// the other of the pair (the spare, or the chain a wrap swapped out) then only around the
     /// loop start, where it is fed and takes over.
     fn prefetch(&mut self) -> bool {
-        let playing = self.shared.playing_spare.load(Ordering::Acquire) as usize;
+        // new decks that have not taken over yet are the pair's first
+        let epoch = self.shared.playing.load(Ordering::Acquire);
+        let playing = self.tracked[1].as_ref().is_some_and(|t| t.epoch == epoch) as usize;
         let shared = &self.shared;
         let all = [shared.position.load(Ordering::Acquire), shared.loop_start.load(Ordering::Acquire), shared.cue.load(Ordering::Acquire)];
         if let Some(t) = self.tracked[playing].as_mut() {
