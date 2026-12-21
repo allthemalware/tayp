@@ -705,11 +705,9 @@ unsafe extern "C" fn state_load(p: *const clap_plugin, stream: *const clap_istre
 static EXT_LATENCY: clap_plugin_latency = clap_plugin_latency { get: Some(latency_get) };
 
 unsafe extern "C" fn latency_get(p: *const clap_plugin) -> u32 {
-    let pl = unsafe { this(p) };
-    match unsafe { audio(pl) }.as_ref() {
-        Some(a) => a.engine.latency() as u32,
-        None => pl.reported_latency.load(Ordering::Acquire),
-    }
+    // not from the engine: the audio thread may be replacing its decks as the host asks. The
+    // latency only changes in `activate`, which stores it.
+    unsafe { this(p) }.reported_latency.load(Ordering::Acquire)
 }
 
 static EXT_AUDIO_PORTS: clap_plugin_audio_ports = clap_plugin_audio_ports { count: Some(ports_count), get: Some(ports_get) };
