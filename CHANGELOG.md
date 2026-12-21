@@ -13,6 +13,7 @@ The first beta, and the first release to download.
   it**: open them with the alpha, note the settings, and set them again.
 - From this version on, projects keep opening in later ones: parameters, choices and presets keep
   their places and names.
+- You may sell the music you make with Tayp ([the permission](https://github.com/allthemalware/tayp/blob/main/MUSIC-PERMISSION.md)).
 
 ### Fixed
 

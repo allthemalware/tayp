@@ -18,5 +18,5 @@ This beta has been used in Bitwig on Linux. On macOS and Windows it has only pas
 tests; nobody has yet tried it in a host there. Please say how it went, good or bad:
 https://github.com/allthemalware/tayp/issues
 
-LICENSE.txt is Tayp's licence; THIRD-PARTY-LICENSES.txt and LICENSE-DejaVu.txt cover what it is
-built with.
+LICENSE.txt is Tayp's licence, MUSIC-PERMISSION.txt lets you sell the music you make with it, and
+THIRD-PARTY-LICENSES.txt and LICENSE-DejaVu.txt cover what it is built with.

@@ -47,6 +47,7 @@ esac
 
 cp packaging/INSTALL.txt THIRD-PARTY-LICENSES.txt "$stage/"
 cp LICENSE "$stage/LICENSE.txt"
+cp MUSIC-PERMISSION.md "$stage/MUSIC-PERMISSION.txt"
 cp assets/LICENSE-DejaVu "$stage/LICENSE-DejaVu.txt"
 
 cd dist/stage

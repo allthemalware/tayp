@@ -83,7 +83,8 @@ you can send.
 ## Licence and credits
 
 [PolyForm Noncommercial 1.0.0](LICENSE): free for any noncommercial purpose; commercial use needs a
-separate licence from the author.
+separate licence from the author. Music is an exception: you may sell and be paid for what you make
+with Tayp ([`MUSIC-PERMISSION.md`](MUSIC-PERMISSION.md)).
 
 The editor uses DejaVu Sans Mono ([licence](assets/LICENSE-DejaVu)); the Rust dependencies keep
 their own licences ([`THIRD-PARTY-LICENSES.txt`](THIRD-PARTY-LICENSES.txt)). Dolby, VHS and the
