@@ -46,8 +46,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 /// How projects find the plugin: it never changes.
-pub const PLUGIN_ID: &CStr = c"allthemalware.link.tayp";
-const PROVIDER_ID: &CStr = c"allthemalware.link.tayp.presets";
+pub const PLUGIN_ID: &CStr = c"link.allthemalware.tayp";
+const PROVIDER_ID: &CStr = c"link.allthemalware.tayp.presets";
 const VENDOR: &CStr = c"allthemalware";
 /// Saved-state format, written with the values. It goes up only when an older version would read
 /// a newer state wrongly; a new parameter does not need it (see `state_from_bytes`).

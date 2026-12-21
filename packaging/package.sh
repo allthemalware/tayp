@@ -28,7 +28,7 @@ case "$platform" in
 <plist version="1.0">
 <dict>
   <key>CFBundleExecutable</key><string>tayp</string>
-  <key>CFBundleIdentifier</key><string>allthemalware.link.tayp</string>
+  <key>CFBundleIdentifier</key><string>link.allthemalware.tayp</string>
   <key>CFBundleName</key><string>Tayp</string>
   <key>CFBundlePackageType</key><string>BNDL</string>
   <key>CFBundleSignature</key><string>????</string>

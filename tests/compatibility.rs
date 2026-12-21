@@ -62,7 +62,7 @@ fn freeze() {
 
 #[test]
 fn the_plugin_keeps_its_id() {
-    assert_eq!(tayp::PLUGIN_ID, c"allthemalware.link.tayp");
+    assert_eq!(tayp::PLUGIN_ID, c"link.allthemalware.tayp");
 }
 
 #[test]

@@ -9,7 +9,7 @@ The first beta, and the first release to download.
 
 ### Changed since the alpha
 
-- The plugin's id is now `allthemalware.link.tayp`. **Projects saved with an alpha build do not find
+- The plugin's id is now `link.allthemalware.tayp`. **Projects saved with an alpha build do not find
   it**: open them with the alpha, note the settings, and set them again.
 - From this version on, projects keep opening in later ones: parameters, choices and presets keep
   their places and names.

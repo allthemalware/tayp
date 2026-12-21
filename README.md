@@ -48,7 +48,7 @@ enough for one machine, or one with a copy; three generations or the digital ans
 ## What stays the same
 
 From 0.1.0-beta.1 on, a later version opens the projects of an earlier one with every setting as it
-was. The plugin's id (`allthemalware.link.tayp`), the parameters with their ids and choices, and the
+was. The plugin's id (`link.allthemalware.tayp`), the parameters with their ids and choices, and the
 presets' places and names do not change; new ones are added at the end.
 
 The sound is not fixed yet. Many constants are estimates
