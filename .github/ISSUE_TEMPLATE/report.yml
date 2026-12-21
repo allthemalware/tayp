@@ -1,0 +1,53 @@
+name: Bug or host report
+description: Something went wrong, or Tayp works in a host or system it had not been tried in
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What is this?
+      options:
+        - Something went wrong
+        - It works here (a host report)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Tayp version
+      placeholder: 0.1.0-beta.1
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system and processor
+      placeholder: macOS 15.2, Apple M2
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host and its version
+      placeholder: REAPER 7.30
+    validations:
+      required: true
+  - type: input
+    id: audio
+    attributes:
+      label: Sample rate and buffer size
+      placeholder: 48 kHz, 256 samples
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: >
+        For a bug, the steps that lead to it, what you expected, and the preset or settings.
+        For a host report, what you tried: the editor, saving and reopening a project, looping,
+        exporting.
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: A crash log, a screenshot or a short recording.
