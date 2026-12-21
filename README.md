@@ -45,8 +45,9 @@ places a host looks:
 | macOS | `target/release/libtayp.dylib`, in a bundle | `~/Library/Audio/Plug-Ins/CLAP/tayp.clap` |
 | Windows | `target\release\tayp.dll` | `%COMMONPROGRAMFILES%\CLAP\tayp.clap` |
 
-[`build.yml`](.github/workflows/build.yml) builds and tests all three on every push and keeps the
-result as an artifact of the run, with the macOS bundle made up. Those builds are unsigned, and
+[`build.yml`](.github/workflows/build.yml) builds all three on every push, runs the tests and
+[clap-validator](https://github.com/free-audio/clap-validator) on them, and keeps the result as an
+artifact of the run, with the macOS bundle made up. Those builds are unsigned, and
 the macOS and Windows ones are untried.
 
 The plugin is `vhs-phys.tayp`, one stereo input and one stereo output.

@@ -1,7 +1,8 @@
 name: Build
 
-# Early build: this builds the plugin for Linux, macOS and Windows, runs the tests and keeps the
-# result as a download of the run. It publishes nothing. Actions are pinned to a commit.
+# Early build: this builds the plugin for Linux, macOS and Windows, runs the tests and
+# clap-validator, and keeps the result as a download of the run. It publishes nothing. Actions and
+# the validator are pinned to a commit.
 
 on:
   push:
@@ -99,3 +100,11 @@ jobs:
       # After the upload, so a failing test still leaves the build to look at.
       - name: Test
         run: cargo test --release --locked
+
+      # The packaged plugin as a host loads it. Built from a commit: the last release (0.4.1) hangs
+      # on plugins with preset discovery, which was fixed after it.
+      - name: Install clap-validator
+        run: cargo install --locked --git https://github.com/free-audio/clap-validator --rev 1ca4c22f3214089d8c422a8df096d977adfe7ce7 clap-validator
+
+      - name: Validate
+        run: clap-validator validate --only-failed dist/tayp.clap
