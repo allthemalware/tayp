@@ -1,6 +1,8 @@
 //! The plugin's parameters: what a person sets on the deck, the tape and the room, in the same
 //! units as `Condition`. A parameter's CLAP id is its index in `SPECS`, so the table only ever
-//! grows at the end: saved projects and automation lanes refer to these ids.
+//! grows at the end: saved projects and automation lanes refer to these ids. The same goes for the
+//! choices of a parameter, saved by their place, and a range may grow but not shrink
+//! (`tests/compatibility.rs`).
 
 use crate::presets;
 use std::sync::OnceLock;

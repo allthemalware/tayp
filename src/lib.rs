@@ -45,10 +45,12 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
-pub const PLUGIN_ID: &CStr = c"vhs-phys.tayp";
-const PROVIDER_ID: &CStr = c"vhs-phys.tayp.presets";
-const VENDOR: &CStr = c"vhs-phys";
-/// Saved-state format, written with the values so a later version can read old projects.
+/// How projects find the plugin: it never changes.
+pub const PLUGIN_ID: &CStr = c"allthemalware.link.tayp";
+const PROVIDER_ID: &CStr = c"allthemalware.link.tayp.presets";
+const VENDOR: &CStr = c"allthemalware";
+/// Saved-state format, written with the values. It goes up only when an older version would read
+/// a newer state wrongly; a new parameter does not need it (see `state_from_bytes`).
 const STATE_FORMAT: u64 = 1;
 
 /// A static holding raw pointers to other statics, which never change.
@@ -69,11 +71,11 @@ static DESCRIPTOR: Static<clap_plugin_descriptor> = Static(clap_plugin_descripto
     id: PLUGIN_ID.as_ptr(),
     name: c"Tayp".as_ptr(),
     vendor: VENDOR.as_ptr(),
-    url: c"".as_ptr(),
-    manual_url: c"".as_ptr(),
-    support_url: c"".as_ptr(),
-    version: c"0.1.0-alpha.1".as_ptr(),
-    description: c"Early build. Tape machines as physical models: VHS linear and Hi-Fi, compact cassette, microcassette and open reel, dubs between them, and the telephone line before an answering machine.".as_ptr(),
+    url: c"https://github.com/allthemalware/tayp".as_ptr(),
+    manual_url: c"https://github.com/allthemalware/tayp/blob/main/docs/TAYP.md".as_ptr(),
+    support_url: c"https://github.com/allthemalware/tayp/issues".as_ptr(),
+    version: concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr() as *const c_char,
+    description: c"Tape machines as physical models: VHS linear and Hi-Fi, compact cassette, microcassette and open reel, dubs between them, and the telephone line before an answering machine.".as_ptr(),
     features: FEATURES.0.as_ptr(),
 });
 
@@ -648,9 +650,13 @@ pub fn state_to_bytes(s: &Settings) -> Vec<u8> {
 }
 
 /// Settings from saved state. Keys it does not know are ignored and missing ones keep their
-/// defaults, so states of other versions load.
+/// defaults, so states of other versions load; a state of a later format is refused, so the host
+/// can say so.
 pub fn state_from_bytes(bytes: &[u8]) -> Option<Settings> {
     let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    if v.get("format")?.as_u64()? > STATE_FORMAT {
+        return None;
+    }
     let values = v.get("values")?.as_object()?;
     let mut s = Settings::default();
     for (k, x) in values {

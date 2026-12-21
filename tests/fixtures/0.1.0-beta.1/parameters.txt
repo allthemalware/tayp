@@ -1,0 +1,56 @@
+0	preset	0	128	
+1	standard	0	1	NTSC (525/60) | PAL (625/50)
+2	track	0	2	Linear mono | Linear stereo | Hi-Fi stereo
+3	generations	1	5	
+4	tape_seed	1	9999	
+5	timeline	0	1	
+6	record_level	-24	12	
+7	output_level	-24	12	
+8	tape_speed	0	2	SP | LP | EP
+9	tape_age	0	50	
+10	tape_storage	0	1	
+11	tape_quality	0	1	
+12	tape_passes	1	500	
+13	tape_stretch	0	1	
+14	tape_position	0	240	
+15	head_wear	0	1	
+16	head_clog	0	1	
+17	drum_wear	0	1	
+18	deck_age	0	50	
+19	deck_temp	20	85	
+20	deck_humidity	0	1	
+21	psu_smps	0	1	
+22	mains	0	2	Same as the standard | 50 Hz | 60 Hz
+23	mains_deviation	-1	1	
+24	mains_sag	0	0.2	
+25	tracking_error	0	40	
+26	tracking_slope	-60	60	
+27	tension	-1	1	
+28	rec_deck_age	0	50	
+29	rec_deck_temp	20	85	
+30	phone	0	3	Off | GSM call | GPRS data | LTE
+31	phone_distance	2	200	
+32	am_station	0	1	
+33	radio_freq	0.5	19	
+34	radio_field	0	50	
+35	ground_loop	0	1000	
+36	stray_field	0	50	
+37	dimmer	0	170	
+38	head_magnet	0	3	None | Fridge magnet | Neodymium disc | Speaker magnet
+39	head_magnet_cm	1	30	
+40	shielding	0	40	
+41	approach	0	60	
+42	format	0	5	VHS | Compact cassette | Microcassette | Reel 19 cm/s | Reel 9.5 cm/s | No tape
+43	formulation	0	2	Type I ferric | Type II chrome | Type IV metal
+44	recorded_as	0	3	The tape's own type | Type I | Type II | Type IV
+45	playback_eq	0	2	As recorded | 120 us | 70 us
+46	bias_trim	-6	6	
+47	azimuth	-30	30	
+48	dolby_record	0	1	
+49	dolby_playback	0	1	
+50	auto_level	0	1	
+51	transport_wear	0	1	
+52	phone_line	0	2	None | Analog exchange | Digital exchange
+53	line_km	0.1	8	
+54	line_loaded	0	1	
+55	copy_onto	0	5	Nothing | VHS | Compact cassette | Microcassette | Reel 19 cm/s | Reel 9.5 cm/s

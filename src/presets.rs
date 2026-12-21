@@ -4,6 +4,9 @@
 //!
 //! A preset sets every parameter except the levels, the timeline switch and the choice of tape
 //! (`Settings::set_by_preset`), which stay as the person left them.
+//!
+//! Projects save a preset by its place in the list and hosts load it by its name, so the list only
+//! grows at the end and a name does not change (`tests/compatibility.rs`).
 
 use crate::params::*;
 

@@ -1,6 +1,6 @@
 # Contributing
 
-Tayp is an early build, so bug reports, host reports (which host, which OS, what happened) and
+Tayp is in beta, so bug reports, host reports (which host, which OS, what happened) and
 measurements of real machines are the most useful contributions. For anything larger than a fix,
 open an issue first.
 
@@ -19,6 +19,9 @@ third-party notices where they are, and give the source of any figure you add.
 * The audio thread allocates and blocks on nothing (`tests/no_alloc.rs`). Output is a pure function
   of the absolute sample index, so any split of the stream gives the same bits.
 * Constants sit at the top of a module with a short comment. Comments say why, not what.
+* Projects saved with a released version keep opening (`tests/compatibility.rs`): parameters,
+  choices and presets are only added, at the end. A change to the sound has a line in
+  [`CHANGELOG.md`](CHANGELOG.md).
 * `cargo test` passes, and a new behaviour has a test.
 
 ## Pull requests

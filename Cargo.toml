@@ -1,9 +1,10 @@
 [package]
 name = "tayp"
-version = "0.1.0-alpha.1"
+version = "0.1.0-beta.1"
 edition = "2021"
 license-file = "LICENSE"
-description = "Early build of Tayp, a CLAP audio plugin of tape machines as physical models (VHS, compact cassette, microcassette, open reel, the telephone line before an answering machine)"
+description = "Tayp, a CLAP audio plugin of tape machines as physical models (VHS, compact cassette, microcassette, open reel, the telephone line before an answering machine)"
+repository = "https://github.com/allthemalware/tayp"
 publish = false
 
 [lib]
@@ -11,7 +12,8 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-vhsphys-core = { git = "https://github.com/allthemalware/vhs-phys" }
+# a commit, so an update of the model is a change made here
+vhsphys-core = { git = "https://github.com/allthemalware/vhs-phys", rev = "eebb630d552efdee67b333c9f693d85364a5806c" }
 clap-sys = "0.6"
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: a saved value loads as exactly the value that was saved

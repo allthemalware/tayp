@@ -1,0 +1,128 @@
+Studio Master SP
+Studio Master SP Stereo
+Hi-Fi Master
+New Tape, Ten-Year-Old Deck
+Good Home Recording
+Worn Family Tape
+Thrift Store Find
+Ruined
+LP Fresh
+EP Fresh
+LP Good
+EP Good
+LP Worn
+EP Worn
+EP Bad
+EP Cheap Tape
+LP Stereo
+SP Worn Stereo
+Hi-Fi Good
+Hi-Fi Worn
+Hi-Fi Dropping Out
+Hi-Fi Lost To Linear
+Hi-Fi Tracking Off
+Hi-Fi Mistracked
+Hi-Fi Stretched Tape
+Hi-Fi LP
+Hi-Fi EP Worn
+Hi-Fi Rental Copy
+Hi-Fi Tired Deck
+Hi-Fi Tight Tension
+Second Generation
+Third Generation
+Fourth Generation Bootleg
+Fifth Generation Tape Trade
+Clean Copy Chain
+EP Dub Of A Dub
+Hi-Fi Dub
+Hi-Fi Third Generation
+Worn Copy
+Stereo Dub
+Humid Attic
+Hot Garage
+Damp Basement
+Climate-Controlled Archive
+Shoebox Under The Bed
+Forgotten Since The Eighties
+Library Loan Tape
+Left In A Hot Car
+Dry Capacitors
+Dry Caps, Hot Deck
+Dirty Heads
+Clogged Head
+Worn Heads
+Wow And Flutter
+Stretched
+Heavy Wow
+Sticky Tape Path
+Brownout
+Switch-Mode Supply
+Tired Recording Deck
+Neglected Rental Deck
+Old Deck, New Tape
+Phone On The Deck
+Phone Across The Room
+GPRS Data Buzz
+LTE Phone
+Phone Brought Closer
+AM Station Nearby
+AM Tower Up The Road
+Ground Loop To The TV
+Heavy Ground Loop
+Stray Field
+Deck On Top Of The TV
+Neodymium Near The Heads
+Fridge Magnet On The Lid
+Speaker Next To The Deck
+Magnet Slowly Brought In
+Light Dimmer
+Unshielded Cables
+Busy Living Room
+PAL Home Recording
+PAL LP Worn
+PAL Hi-Fi Worn
+PAL Ground Loop
+NTSC Deck On 50 Hz Mains
+Taped Off TV, 1988
+Aerobics Tape, Played To Death
+Lost Media Find
+Cassette: Ferric
+Cassette: Ferric With Dolby B
+Cassette: Chrome With Dolby B
+Cassette: Metal
+Cassette: Dolby Tape Played Without Dolby
+Cassette: Dolby Mistracking
+Cassette: Chrome On The Ferric Setting
+Cassette: Chrome Played At 120 us
+Cassette: Under-Biased
+Cassette: Over-Biased
+Cassette: Azimuth Off
+Cassette: Car Stereo
+Cassette: Walkman
+Cassette: Boombox Recording
+Cassette: Mixtape, 1991
+Cassette: Chewed Tape
+Cassette: Hot Car Glovebox
+Microcassette: Dictation
+Microcassette: Worn Dictaphone
+Answering Machine: Analog Line
+Answering Machine: Long Rural Line
+Answering Machine: Digital Exchange
+Answering Machine: Old Message Tape
+Answering Machine: Cassette Model
+Phone Line: Analog
+Phone Line: Digital
+Phone Line: Long Loaded Loop
+Reel 19: Studio Copy
+Reel 9.5: Home Recording
+Reel 19: Worn Deck
+Reel 9.5: Attic Find
+Reel 19: Azimuth Off
+Reel 19: Over-Biased
+Reel 9.5: Third Generation
+Reel 19: Mono
+VHS Hi-Fi To Cassette
+Cassette Dub To Microcassette
+Reel Master To Cassette
+Answering Machine Message Copied To VHS
+Cassette: Third Generation

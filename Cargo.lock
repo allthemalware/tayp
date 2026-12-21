@@ -927,7 +927,7 @@ dependencies = [
 
 [[package]]
 name = "tayp"
-version = "0.1.0-alpha.1"
+version = "0.1.0-beta.1"
 dependencies = [
  "baseview",
  "clap-sys",
@@ -1095,7 +1095,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "vhsphys-core"
 version = "0.1.0"
-source = "git+https://github.com/allthemalware/vhs-phys#eebb630d552efdee67b333c9f693d85364a5806c"
+source = "git+https://github.com/allthemalware/vhs-phys?rev=eebb630d552efdee67b333c9f693d85364a5806c#eebb630d552efdee67b333c9f693d85364a5806c"
 dependencies = [
  "rand",
  "rand_distr",
