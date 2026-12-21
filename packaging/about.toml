@@ -1,0 +1,4 @@
+# Licences accepted in the dependencies, in order of preference, for the notices in
+# THIRD-PARTY-LICENSES.txt (see packaging/README.md).
+accepted = ["MIT", "Apache-2.0", "Zlib", "ISC", "BSD-2-Clause", "BSD-3-Clause", "Unicode-3.0"]
+private = { ignore = true }

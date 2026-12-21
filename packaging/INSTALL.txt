@@ -1,0 +1,22 @@
+Tayp: tape machines as physical models, a CLAP audio effect
+https://github.com/allthemalware/tayp
+
+Your host must load CLAP plugins (Bitwig Studio, REAPER and others do). Copy tayp.clap to:
+
+  Linux     ~/.clap/
+  macOS     ~/Library/Audio/Plug-Ins/CLAP/
+  Windows   C:\Program Files\Common Files\CLAP\
+
+Make the folder if it is not there, then have the host scan its plugins again.
+
+macOS: the plugin is not notarised by Apple, so macOS blocks it once it has been downloaded. After
+copying it, run this in Terminal:
+
+  xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/CLAP/tayp.clap
+
+This beta has been used in Bitwig on Linux. On macOS and Windows it has only passed automated
+tests; nobody has yet tried it in a host there. Please say how it went, good or bad:
+https://github.com/allthemalware/tayp/issues
+
+LICENSE.txt is Tayp's licence; THIRD-PARTY-LICENSES.txt and LICENSE-DejaVu.txt cover what it is
+built with.
