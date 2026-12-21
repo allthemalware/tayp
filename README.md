@@ -41,9 +41,9 @@ and copy the `tayp.clap` in it to the folder your host looks in. The host must l
 The macOS build is not notarised by Apple, so macOS blocks it once downloaded. After copying it, run
 `xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/CLAP/tayp.clap` in Terminal.
 
-If it clicks at a loop's start or when you change a setting, use a larger buffer: 256 samples are
-enough for one machine, or one with a copy; three generations or the digital answering machine need
-1024.
+If it clicks when you jump to another place on the timeline, use a larger buffer: 256 samples are
+enough for one machine, or one with a copy; use 512 for three or more generations or the digital
+answering machine.
 
 ## What stays the same
 

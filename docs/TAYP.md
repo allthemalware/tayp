@@ -163,7 +163,9 @@ keeps moving), fills their Hi-Fi fields, primes them with the last stretch of in
 left for it (a ring of the recent input, times the record level, with its programme positions), and
 hands them over. The audio thread runs them through the few blocks played since and crossfades over
 30 ms; where the programme jumped in the meantime it primes them itself, as on a jump. The levels
-ramp over one block. With the host's render mode set to offline, the machines are built and primed
+ramp over one block. The worker keeps the Hi-Fi fields of the newest machines only, so where the old
+ones miss theirs before the crossfade is over (a jump in the middle of a change) the new ones take
+over at once. With the host's render mode set to offline, the machines are built and primed
 on the audio thread at the block where the setting changes, so a bounce with automation is the same
 every time.
 
@@ -197,25 +199,29 @@ thread, so a bounce is exact. `tests/no_alloc.rs` covers the jump.
 
 `cargo run --release --example bench` plays each path through the engine at real pace on one
 thread at 48 kHz, round a 3 s loop whose end the host reports, with one change of setting, and
-times the audio thread's CPU time per block as a share of the block's duration. On a 4-core cloud
-machine, before the spare and the worker's priming (and the other savings: an AVX dot product for
-the FIRs, the Dolby side chain without `powf` and `tan`, hum from phasors, dropout filters only
-where debris is) and after:
+times the audio thread's CPU time per block as a share of the block's duration. On a laptop
+processor of 2017 (Core i5-7440HQ), before the spare and the worker's priming (and the other
+savings: an AVX dot product for the FIRs, the Dolby side chain without `powf` and `tan`, hum from
+phasors, dropout filters only where debris is) and after; the last two columns are a jump the
+plugin could not foresee (a click on the timeline, or the loop of a host that does not report its
+end), which primes the machines in its block:
 
-| Path | Latency | 64 frames: mean | 64: loop wrap | 64: change | 256: loop wrap | 256: change |
-| --- | --- | --- | --- | --- | --- | --- |
-| VHS linear, 1 generation | 2.0 ms | 2 % / 3 % | 24 % / 2 % | 28 % / 5 % | 6 % / 2 % | 7 % / 4 % |
-| VHS Hi-Fi, 1 generation | 2.0 ms | 4 % / 4 % | 27 % / 4 % | 29 % / 11 % | 12 % / 3 % | 13 % / 5 % |
-| VHS linear, 5 generations | 10 ms | 10 % / 11 % | 111 % / 18 % | 96 % / 27 % | 28 % / 8 % | 47 % / 41 % |
-| Cassette ("Mixtape, 1991") | 7 ms | 4 % / 3 % | 44 % / 4 % | 42 % / 12 % | 10 % / 2 % | 16 % / 5 % |
-| Microcassette dictation | 12 ms | 2 % / 2 % | 15 % / 1 % | 18 % / 5 % | 4 % / 1 % | 6 % / 2 % |
-| VHS Hi-Fi copied to cassette | 9 ms | 6 % / 6 % | 67 % / 6 % | 49 % / 22 % | 16 % / 5 % | 18 % / 12 % |
-| Reel copied to cassette | 12 ms | 4 % / 3 % | 39 % / 3 % | 55 % / 13 % | 17 % / 3 % | 16 % / 4 % |
-| Digital answering machine | 25 ms | 5 % / 5 % | 79 % / 10 % | 159 % / 17 % | 42 % / 5 % | 31 % / 15 % |
-| Cassette, 3 generations, Dolby B | 21 ms | 10 % / 8 % | 195 % / 6 % | 173 % / 22 % | 57 % / 6 % | 48 % / 19 % |
+| Path | Latency | 64 frames: mean | 64: loop wrap | 64: change | 256: loop wrap | 256: change | 256: other jump | 512: other jump |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| VHS linear, 1 generation | 2.0 ms | 7 % / 8 % | 79 % / 9 % | 83 % / 20 % | 23 % / 6 % | 30 % / 13 % | 25 % | 14 % |
+| VHS Hi-Fi, 1 generation | 2.0 ms | 11 % / 12 % | 78 % / 11 % | 35 % / 35 % | 21 % / 12 % | 12 % / 12 % | 11 % | 11 % |
+| VHS linear, 5 generations | 10 ms | 32 % / 33 % | 372 % / 37 % | 317 % / 143 % | 113 % / 31 % | 83 % / 39 % | 88 % | 76 % |
+| Cassette ("Mixtape, 1991") | 7 ms | 13 % / 9 % | 164 % / 11 % | 180 % / 22 % | 50 % / 9 % | 65 % / 21 % | 31 % | 21 % |
+| Microcassette dictation | 12 ms | 5 % / 4 % | 22 % / 2 % | 69 % / 14 % | 18 % / 3 % | 23 % / 7 % | 13 % | 7 % |
+| VHS Hi-Fi copied to cassette | 9 ms | 17 % / 15 % | 234 % / 21 % | 103 % / 32 % | 33 % / 8 % | 28 % / 10 % | 29 % | 35 % |
+| Reel copied to cassette | 12 ms | 14 % / 9 % | 212 % / 11 % | 237 % / 24 % | 65 % / 10 % | 79 % / 13 % | 12 % | 7 % |
+| Digital answering machine | 25 ms | 16 % / 13 % | 396 % / 13 % | 153 % / 23 % | 158 % / 17 % | 50 % / 13 % | 120 % | 50 % |
+| Cassette, 3 generations, Dolby B | 21 ms | 28 % / 20 % | 541 % / 19 % | 564 % / 52 % | 118 % / 14 % | 78 % / 21 % | 156 % | 69 % |
 
-A change still runs both sets of machines for the 30 ms of the crossfade. Every path now plays,
-loops and takes changes of setting with 64-frame buffers on such a machine.
+A change still runs both sets of machines for the 30 ms of the crossfade. Loops and changes of
+setting stay within the block with 64-frame buffers on such a machine, but for a change on five
+generations of VHS; with 256 frames everything does, except a jump elsewhere on three generations of
+cassette or the digital answering machine, which needs 512.
 
 The output follows the host's sample rate: the VHS hiss keeps its spectral density and its
 spacing-loss filters their range and length in time at any rate (vhs-phys's `tests/audio_stream.rs` compares
