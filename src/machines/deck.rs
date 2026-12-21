@@ -294,8 +294,10 @@ impl TapeDeck {
         // record equaliser: together with the standard's high-frequency cut it puts the standard's
         // flux on the aligned tape (whose short-circuit flux response is `sc`), within its boost
         let n400 = eq_pb(400.0, tau_rec).abs();
-        let rec_std = Biquad::one_pole_lp(1.0 / (2.0 * PI * tau_rec), rate).scaled(n400);
-        let pb_eq = Biquad::first_order_pz(1.0 / tau_pb, 2.0 * PI * (0.45 * rate).min(PB_AMP_HZ.max(0.25 * rate)), rate).scaled(1.0 / n400);
+        // (a corner past the Nyquist frequency, at a very low sample rate, would be unstable)
+        let max_hz = 0.45 * rate;
+        let rec_std = Biquad::one_pole_lp((1.0 / (2.0 * PI * tau_rec)).min(max_hz), rate).scaled(n400);
+        let pb_eq = Biquad::first_order_pz((1.0 / tau_pb).min(2.0 * PI * max_hz), 2.0 * PI * max_hz.min(PB_AMP_HZ.max(0.25 * rate)), rate).scaled(1.0 / n400);
         // the circuits' digital twins are exact at low frequencies and warp towards the Nyquist
         // frequency; the filters below carry the ratio to the analog networks
         let iir = |b: &Biquad, fr: f64| {

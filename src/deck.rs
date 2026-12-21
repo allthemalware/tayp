@@ -5,6 +5,11 @@ use crate::params::*;
 use eng::format::TapeSpeed;
 use vhsphys_core::interference_params::{MagnetKind, PhoneMode, RadioMod};
 
+/// Highest corner of the playback equaliser's low-pass, as a fraction of the sample rate: nearer
+/// the Nyquist frequency and past it the digital filter is unstable. It is above the deck's own
+/// corner (10.5 kHz at SP) at every rate from 24 kHz up.
+const MAX_CORNER: f64 = 0.45;
+
 pub type Processor = eng::audio::AudioProcessor;
 pub type Fields = eng::audio::HifiFields;
 pub type Field = eng::audio::HifiField;
@@ -67,6 +72,9 @@ pub fn config_text(s: &Settings) -> Result<String, String> {
 
 /// One deck and tape per generation, as `vhsphys --generations` builds them.
 pub fn build(s: &Settings, rate: f64) -> Result<Vec<Processor>, String> {
-    let params = eng::config::generation_params(None, &config_text(s)?, s.seed(), s.generations())?;
+    let mut params = eng::config::generation_params(None, &config_text(s)?, s.seed(), s.generations())?;
+    for p in params.iter_mut() {
+        p.audio.corner_sp_hz = p.audio.corner_sp_hz.min(MAX_CORNER * rate / p.speed.ratio());
+    }
     Ok(params.iter().map(|p| Processor::new(p, rate, s.channels())).collect())
 }

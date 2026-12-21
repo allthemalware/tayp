@@ -453,3 +453,25 @@ fn a_pal_deck_set_to_ep_plays_at_lp() {
     assert!(ep == lp, "PAL has no EP: the deck runs at LP");
     assert!(sp != lp);
 }
+
+#[test]
+fn every_machine_plays_at_any_sample_rate() {
+    for rate in [1234.5678, 6000.0, 8000.0, 12_345.678, 16_000.0, 22_050.0, 44_100.0, 192_000.0] {
+        for (format, speed, line) in [(0.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 2.0, 0.0), (1.0, 0.0, 0.0), (2.0, 0.0, 1.0), (3.0, 0.0, 0.0), (4.0, 0.0, 0.0), (5.0, 0.0, 2.0)] {
+            let mut inst = Instance::new();
+            inst.set_offline(true);
+            inst.flush(&[(FORMAT, format), (TAPE_SPEED, speed), (PHONE_LINE, line), (DOLBY_RECORD, 1.0), (DOLBY_PLAYBACK, 1.0)]);
+            inst.activate(rate, 256);
+            let mut out = Vec::new();
+            for b in 0..40i64 {
+                // a 200 Hz tone: inside every band here
+                let x: Vec<f32> = (0..256).map(|i| (0.2 * (2.0 * std::f64::consts::PI * 200.0 * (b * 256 + i) as f64 / rate).sin()) as f32).collect();
+                out.extend(inst.process(&x, &x, Some(b * 256), None, &[]).0);
+            }
+            let what = format!("{} at {rate} Hz, speed {speed}, line {line}", FORMATS[format as usize]);
+            assert!(out.iter().all(|v| v.is_finite()), "{what}: the output is not finite");
+            let level = rms(&out[out.len() / 2..]);
+            assert!(level > 0.005 && level < 0.5, "{what}: the level is {level:.4}");
+        }
+    }
+}
