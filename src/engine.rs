@@ -340,14 +340,14 @@ impl Engine {
         // the fields around where the playhead was last time and where the transport is parked,
         // so the first block finds them
         let mut sent = vec![BTreeSet::new(); sources.len()];
-        let mut spare_sent = vec![BTreeSet::new(); sources.len()];
         for place in [&shared.position, &shared.cue, &shared.loop_start] {
             let at = place.load(Ordering::Acquire);
             if at != i64::MIN {
                 warm(&chain, &sources, &offsets, at, prime, LOOKAHEAD_S * rate, &mut sent);
-                warm(&spare, &sources, &offsets, at, prime, LOOKAHEAD_S * rate, &mut spare_sent);
             }
         }
+        // (the spare's are left to the worker: they are not needed before the first loop wrap)
+        let spare_sent = vec![BTreeSet::new(); sources.len()];
 
         // `shared` may have served an engine before, with epochs of its own
         shared.playing.store(0, Ordering::Release);
@@ -969,16 +969,14 @@ impl Worker {
         let sources = chain.field_sources();
         let offsets: Vec<i64> = (0..chain.stages()).map(|g| chain.offset(g)).collect();
         let mut sent = vec![BTreeSet::new(); sources.len()];
-        let mut spare_sent = vec![BTreeSet::new(); sources.len()];
         for place in [&self.shared.position, &self.shared.cue, &self.shared.loop_start] {
             let at = place.load(Ordering::Acquire);
             if at != i64::MIN {
                 warm(&chain, &sources, &offsets, at, self.prime, LOOKAHEAD_S * self.rate, &mut sent);
-                if let Some(c) = spare.as_ref() {
-                    warm(c, &sources, &offsets, at, self.prime, LOOKAHEAD_S * self.rate, &mut spare_sent);
-                }
             }
         }
+        // the spare's fields follow once the new decks are on their way
+        let spare_sent = vec![BTreeSet::new(); sources.len()];
         // prime the decks here with the latest input, so the audio thread only catches up the
         // few blocks played since
         let primed_to = self.prime_here(&mut chain);
