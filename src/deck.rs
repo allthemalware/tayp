@@ -23,7 +23,7 @@ pub fn condition(s: &Settings) -> eng::condition::Condition {
         tape_passes: s.get(TAPE_PASSES),
         tape_stretch: s.get(TAPE_STRETCH),
         tape_position_m: s.get(TAPE_POSITION),
-        tape_speed: TapeSpeed::ALL[s.index(TAPE_SPEED).min(2)],
+        tape_speed: TapeSpeed::ALL[s.tape_speed()],
         head_wear: s.get(HEAD_WEAR),
         head_clog: s.get(HEAD_CLOG),
         drum_wear: s.get(DRUM_WEAR),

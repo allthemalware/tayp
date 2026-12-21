@@ -408,3 +408,48 @@ fn changing_the_machine_asks_the_host_for_a_restart() {
     let (ol, _) = inst.process(&l, &r, Some(0), None, &[]);
     assert!(ol.iter().all(|v| v.is_finite()));
 }
+
+#[test]
+fn every_combination_of_choices_can_be_played() {
+    use tayp::chain::Chain;
+    let count = |i: usize| SPECS[i].max as usize + 1;
+    for format in 0..count(FORMAT) {
+        // nothing, a copy onto a VHS deck and one onto a cassette
+        for copy in 0..3 {
+            for standard in 0..count(STANDARD) {
+                for track in 0..count(TRACK) {
+                    for speed in 0..count(TAPE_SPEED) {
+                        let mut s = Settings::default();
+                        for (i, x) in [(FORMAT, format), (COPY_ONTO, copy), (STANDARD, standard), (TRACK, track), (TAPE_SPEED, speed)] {
+                            s.set(i, x as f64);
+                        }
+                        if let Err(e) = Chain::new(&s, RATE, 64) {
+                            panic!("machine {format}, copy {copy}, standard {standard}, track {track}, speed {speed}: {e}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_pal_deck_set_to_ep_plays_at_lp() {
+    let render = |speed: f64| {
+        let mut inst = Instance::new();
+        inst.set_offline(true);
+        inst.flush(&[(STANDARD, STANDARD_PAL as f64), (TAPE_SPEED, speed)]);
+        inst.activate(RATE, 512);
+        let mut out = Vec::new();
+        for b in 0..40i64 {
+            let (l, r) = programme(b * 512, 512, RATE);
+            out.extend(inst.process(&l, &r, Some(b * 512), None, &[]).0);
+        }
+        // the setting itself stays as it was made, so going back to NTSC brings EP back
+        assert_eq!(inst.value(TAPE_SPEED), speed);
+        out
+    };
+    let (sp, lp, ep) = (render(0.0), render(1.0), render(2.0));
+    assert!(ep == lp, "PAL has no EP: the deck runs at LP");
+    assert!(sp != lp);
+}

@@ -256,7 +256,7 @@ fn machine_caption(s: &Settings) -> String {
     let f = s.format();
     match f {
         FORMAT_VHS => {
-            let speed = ["SP 33.35", "LP 16.67", "EP 11.12"][s.index(TAPE_SPEED).min(2)];
+            let speed = ["SP 33.35", "LP 16.67", "EP 11.12"][s.tape_speed()];
             let track = ["LINEAR MONO", "LINEAR STEREO", "HI-FI"][s.track()];
             format!("{speed} MM/S // {track}")
         }
@@ -312,6 +312,15 @@ fn short_choice(id: usize, i: usize) -> Option<&'static str> {
         _ => return None,
     };
     list.get(i).copied()
+}
+
+/// The value on a setting's line: as set, but for a speed the deck does not have, where it is the
+/// speed it plays at.
+fn row_text(s: &Settings, id: usize) -> String {
+    if id == TAPE_SPEED && s.tape_speed() != s.index(TAPE_SPEED) {
+        return format!("{} (PAL HAS NO EP)", params::SPEEDS[s.tape_speed()]);
+    }
+    value_text(id, s.get(id))
 }
 
 /// A setting's value as the schematic shows it.
@@ -574,7 +583,7 @@ impl View {
                 draw_art(c, b, s);
                 for r in &b.rows {
                     let active = self.hover == Some(Hit::Row(r.id)) || self.drag.as_ref().is_some_and(|d| d.id == r.id);
-                    draw_row(c, r, s.get(r.id), base.get(r.id), active);
+                    draw_row(c, r, s.get(r.id), base.get(r.id), &row_text(s, r.id), active);
                 }
             }
         }
@@ -583,7 +592,7 @@ impl View {
         let hint = match self.hover {
             Some(Hit::Row(id)) => {
                 let spec = &SPECS[id];
-                format!("{}: {}  //  PRESET {}", spec.name.to_uppercase(), value_text(id, s.get(id)), value_text(id, base.get(id)))
+                format!("{}: {}  //  PRESET {}", spec.name.to_uppercase(), row_text(s, id), value_text(id, base.get(id)))
             }
             Some(Hit::Preset(k)) => format!("{} // CLICK TO LOAD", PRESETS[k].name.to_uppercase()),
             _ => "HOVER A LINE. DRAG TO SET (SHIFT: FINE). WHEEL TO STEP. DOUBLE CLICK FOR THE PRESET'S VALUE.".into(),
@@ -714,15 +723,14 @@ fn draw_block(c: &mut Canvas, b: &Block) {
     }
 }
 
-fn draw_row(c: &mut Canvas, r: &Row, v: f64, base: f64, active: bool) {
+fn draw_row(c: &mut Canvas, r: &Row, v: f64, base: f64, vt: &str, active: bool) {
     let edited = v != base;
     let tier = if !r.enabled { Tier::Faint } else if active { Tier::Hot } else { Tier::Norm };
-    let vt = value_text(r.id, v);
     let lw = c.text(r.label, r.x, r.y + 12.0, FONT_SIZE, tier, Align::Left);
     let value_tier = if edited && r.enabled { Tier::Warn } else { tier };
     // a value too long for its line is set smaller
-    let size = if lw + c.text_width(&vt, FONT_SIZE) + 10.0 > r.w { FONT_SIZE - 2.0 } else { FONT_SIZE };
-    let vw = c.text(&vt, r.x + r.w, r.y + 12.0, size, value_tier, Align::Right);
+    let size = if lw + c.text_width(vt, FONT_SIZE) + 10.0 > r.w { FONT_SIZE - 2.0 } else { FONT_SIZE };
+    let vw = c.text(vt, r.x + r.w, r.y + 12.0, size, value_tier, Align::Right);
     let (d0, d1) = (r.x + lw + 6.0, r.x + r.w - vw - 7.0);
     if d1 > d0 {
         let dot = c.text_width(".", FONT_SIZE) + 0.6;
@@ -1144,6 +1152,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_speed_line_shows_what_a_pal_deck_plays() {
+        let mut s = Settings::default();
+        s.set(TAPE_SPEED, SPEED_EP as f64);
+        assert_eq!(row_text(&s, TAPE_SPEED), "EP");
+        assert!(machine_caption(&s).starts_with("EP"));
+        s.set(STANDARD, STANDARD_PAL as f64);
+        assert_eq!(row_text(&s, TAPE_SPEED), "LP (PAL HAS NO EP)");
+        assert!(machine_caption(&s).starts_with("LP"));
     }
 
     #[test]

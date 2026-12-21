@@ -59,6 +59,9 @@ pub const TRACK_HIFI: usize = 2;
 /// Standard choices.
 pub const STANDARD_NTSC: usize = 0;
 pub const STANDARD_PAL: usize = 1;
+/// Tape speed choices.
+pub const SPEED_LP: usize = 1;
+pub const SPEED_EP: usize = 2;
 /// Largest number of generations (the master and four dubs).
 pub const MAX_GENERATIONS: usize = 5;
 
@@ -231,6 +234,12 @@ impl Settings {
     /// Channels the decks process: one for the mono linear track, two otherwise.
     pub fn channels(&self) -> usize {
         if self.track() == TRACK_MONO { 1 } else { 2 }
+    }
+    /// The VHS speed the deck runs at. A PAL deck has no EP, so one set to it runs at LP; the
+    /// setting stays as it is, for a return to NTSC.
+    pub fn tape_speed(&self) -> usize {
+        let speed = self.index(TAPE_SPEED).min(SPEED_EP);
+        if self.index(STANDARD) == STANDARD_PAL { speed.min(SPEED_LP) } else { speed }
     }
     pub fn format(&self) -> usize {
         self.index(FORMAT).min(FORMAT_NONE)

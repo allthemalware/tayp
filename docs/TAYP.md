@@ -51,7 +51,7 @@ one of those asks the host to restart the plugin.
 | Machine | the machine (VHS, compact cassette, microcassette, reel 19 cm/s, reel 9.5 cm/s, no tape), the final copy (nothing or one of the machines) |
 | Deck | standard (NTSC 525/60 or PAL 625/50), audio track (linear mono, linear stereo, Hi-Fi stereo; a cassette or reel plays mono or stereo), generations (1 to 5), tape follows the timeline |
 | Levels | record level, output level (-24 to +12 dB); the reference flux is recorded by a -18 dBFS input |
-| Tape | tape (which tape: the seed of its defects, wear and transport), VHS speed (SP, LP, EP), age, storage, quality, times played, stretch, position on the tape |
+| Tape | tape (which tape: the seed of its defects, wear and transport), VHS speed (SP, LP, EP; PAL has no EP, so a PAL deck set to it runs at LP), age, storage, quality, times played, stretch, position on the tape |
 | Cassette and reel | tape type (I, II, IV), the tape-type switch it was recorded at, playback equalisation (as recorded, 120 us, 70 us), bias trim, head azimuth error, Dolby B on recording and on playback, automatic record level, transport wear |
 | Playback deck | head wear, head clog, drum wear (the Hi-Fi heads' wander), deck age, temperature, storage humidity, switch-mode supply, tracking error and slope (the Hi-Fi heads), back tension |
 | Recording deck | age, temperature (the VHS recorder's bias drift) |
